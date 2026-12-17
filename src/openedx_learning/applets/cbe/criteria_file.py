@@ -1,16 +1,207 @@
 """
-The competency criteria file format that a course export writes.
+The competency criteria file format that a course export writes and a course import reads.
 
 The file is JSON text with a top-level ``version``.
 """
+from __future__ import annotations
+
 import json
+import logging
+from dataclasses import dataclass
 from typing import Any
+
+from opaque_keys import InvalidKeyError
+from opaque_keys.edx.keys import CourseKey, UsageKey
+
+log = logging.getLogger(__name__)
 
 CRITERIA_FILE_VERSION: int = 1
 # The name never changes between format versions, because importers find the file by name.
 COMPETENCY_CRITERIA_FILE_NAME: str = "competency_criteria.json"
 
+_MAX_GROUP_NAME_LENGTH = 255
+_MAX_ORDERING = 2147483647
+_LOGGED_NAME_LENGTH = 50
+_LOGIC_OPERATORS = ("AND", "OR", None)
+_RULE_SOURCES = ("rule_profile", "override")
+
+
+class CriteriaFileError(ValueError):
+    """The criteria file can't be read as a whole."""
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class FileCriterion:
+    """One rule on one block, as the file states it."""
+
+    object_id: str
+    rule_type: str
+    rule_payload: dict[str, Any]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class FileGroup:
+    """One criteria group, with its children in file order."""
+
+    name: str
+    ordering: int
+    logic_operator: str | None
+    criteria: tuple[FileCriterion, ...]
+    groups: tuple[FileGroup, ...]
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class FileCompetency:
+    """One competency's criteria tree, as the file states it."""
+
+    taxonomy_export_id: str
+    tag_external_id: str
+    root_logic_operator: str | None
+    course_group: FileGroup
+
+
+class _InvalidEntry(Exception):
+    """An entry of the file breaks a rule; the message says which."""
+
 
 def render_criteria_file(competencies: list[dict[str, Any]]) -> str:
     """Return the criteria file text for ``competencies``, in a stable key order."""
     return json.dumps({"version": CRITERIA_FILE_VERSION, "competencies": competencies}, indent=2, sort_keys=True)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _require_object(value: Any, what: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _InvalidEntry(f"{what} is not an object")
+    return value
+
+
+def _require_str(entry: dict[str, Any], key: str) -> str:
+    value = entry.get(key)
+    if not isinstance(value, str):
+        raise _InvalidEntry(f"{key!r} is not a string")
+    return value
+
+
+def _require_logic_operator(entry: dict[str, Any], key: str) -> str | None:
+    if key not in entry or entry[key] not in _LOGIC_OPERATORS:
+        raise _InvalidEntry(f"{key!r} is missing or not 'AND', 'OR', or null")
+    return entry[key]
+
+
+def _parse_criterion(value: Any, course_key: CourseKey) -> FileCriterion:
+    """Return the criterion ``value`` states, or raise ``_InvalidEntry``."""
+    entry = _require_object(value, "criterion")
+    block_type = _require_str(entry, "block_type")
+    block_id = _require_str(entry, "block_id")
+    rule = _require_object(entry.get("rule"), "'rule'")
+    if rule.get("source") not in _RULE_SOURCES:
+        raise _InvalidEntry("rule 'source' is not 'rule_profile' or 'override'")
+    rule_type = _require_str(rule, "rule_type")
+    rule_payload = _require_object(rule.get("rule_payload"), "'rule_payload'")
+    try:
+        object_id = str(course_key.make_usage_key(block_type, block_id))
+        # make_usage_key() alone accepts a block_type such as "" or "a b", so check the key it built.
+        UsageKey.from_string(object_id)
+    except InvalidKeyError as exc:
+        raise _InvalidEntry(f"block type {block_type!r} and block id {block_id!r} don't make a usage key") from exc
+    return FileCriterion(object_id=object_id, rule_type=rule_type, rule_payload=rule_payload)
+
+
+def _parse_criteria(entries: list[Any], course_key: CourseKey) -> tuple[FileCriterion, ...]:
+    """Return the criteria in ``entries``, skipping and logging each one that breaks a rule."""
+    criteria: list[FileCriterion] = []
+    for entry in entries:
+        try:
+            criteria.append(_parse_criterion(entry, course_key))
+        except _InvalidEntry as exc:
+            log.info("Skipping a criterion in the competency criteria file due to a failed parse: %s", exc)
+    return tuple(criteria)
+
+
+def _optional_list(entry: dict[str, Any], key: str) -> list[Any]:
+    value = entry.get(key, [])
+    if not isinstance(value, list):
+        raise _InvalidEntry(f"{key!r} is not a list")
+    return value
+
+
+def _parse_group(value: Any, course_key: CourseKey) -> FileGroup:
+    """Return the group ``value`` states, with everything below it, or raise ``_InvalidEntry``."""
+    entry = _require_object(value, "group")
+    name = _require_str(entry, "name")
+    if len(name) > _MAX_GROUP_NAME_LENGTH:
+        raise _InvalidEntry(
+            f"group name {name[:_LOGGED_NAME_LENGTH]!r}... is {len(name)} characters, "
+            f"longer than {_MAX_GROUP_NAME_LENGTH}"
+        )
+    ordering: Any = entry.get("ordering")
+    if not _is_int(ordering) or not 0 <= ordering <= _MAX_ORDERING:
+        raise _InvalidEntry(f"'ordering' is not an integer from 0 to {_MAX_ORDERING}")
+    logic_operator = _require_logic_operator(entry, "logic_operator")
+    child_entries = _optional_list(entry, "groups")
+    criterion_entries = _optional_list(entry, "criteria")
+    return FileGroup(
+        name=name,
+        ordering=ordering,
+        logic_operator=logic_operator,
+        criteria=_parse_criteria(criterion_entries, course_key),
+        groups=tuple(_parse_group(child, course_key) for child in child_entries),
+    )
+
+
+def _parse_competency(value: Any, course_key: CourseKey) -> FileCompetency:
+    """Return the competency ``value`` states, or raise ``_InvalidEntry``."""
+    entry = _require_object(value, "competency")
+    return FileCompetency(
+        taxonomy_export_id=_require_str(entry, "taxonomy_export_id"),
+        tag_external_id=_require_str(entry, "tag_external_id"),
+        root_logic_operator=_require_logic_operator(entry, "root_logic_operator"),
+        course_group=_parse_group(entry.get("course_group"), course_key),
+    )
+
+
+def _load_document(contents: bytes) -> list[Any]:
+    """Return the ``competencies`` list of ``contents``, or raise ``CriteriaFileError``."""
+    try:
+        document = json.loads(contents)
+    except ValueError as exc:
+        raise CriteriaFileError(f"the file is not valid JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise CriteriaFileError("the top level of the file is not an object")
+    version: Any = document.get("version")
+    if not _is_int(version):
+        raise CriteriaFileError("'version' is missing or is not an integer")
+    if version < 1:
+        raise CriteriaFileError(f"'version' is {version}, but it must be at least 1")
+    if version > CRITERIA_FILE_VERSION:
+        raise CriteriaFileError(
+            f"the file is version {version}, but this instance reads up to version {CRITERIA_FILE_VERSION}"
+        )
+    competencies = document.get("competencies")
+    if not isinstance(competencies, list):
+        raise CriteriaFileError("'competencies' is missing or is not a list")
+    return competencies
+
+
+def parse_criteria_file(contents: bytes, course_key: CourseKey) -> list[FileCompetency]:
+    """
+    Return the competencies in the criteria file ``contents``, in file order.
+
+    Block ``object_id`` values are usage keys built under ``course_key``. Unknown keys are ignored.
+
+    Raise ``CriteriaFileError`` if the file can't be read as a whole: it isn't JSON, its top level or
+    ``version`` or ``competencies`` is malformed, or its ``version`` is newer than this instance reads.
+    A competency that breaks a rule, at any depth of its group tree, is skipped and logged at info. A
+    criterion that breaks a rule is skipped and logged on its own, and its competency is kept.
+    """
+    parsed: list[FileCompetency] = []
+    for entry in _load_document(contents):
+        try:
+            parsed.append(_parse_competency(entry, course_key))
+        except _InvalidEntry as exc:
+            log.info("Skipping a competency in the competency criteria file due to a failed parse: %s", exc)
+    return parsed
