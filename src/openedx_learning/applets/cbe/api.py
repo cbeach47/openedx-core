@@ -439,22 +439,23 @@ def get_competency_criteria_tree(tag: Tag, course_keys: list[CourseKey] | None =
     )
 
 
-def _create_leaf_group(
+def _get_or_create_course_level_group(
     tag: Tag,
     course_run: CourseRun,
-    logic_operator: str | None = None,
+    *,
+    root_logic_operator: str | None = None,
+    course_logic_operator: str | None = None,
 ) -> CompetencyCriteriaGroup:
     """
-    Return a fresh leaf CompetencyCriteriaGroup under ``tag``'s root/course-level groups.
+    Return the course-level CompetencyCriteriaGroup for ``tag`` and ``course_run``, creating it and the root if needed.
 
-    Gets or creates the root and course-level groups, then always creates a new leaf: a
-    tag/course pair can hold more than one leaf, one per criterion. The root and course-level
-    group names are truncated to fit the name column; they are never shown in the UI.
+    The root and course-level group names are truncated to fit the name column; they are never shown in the UI.
+    The two operators apply only to a row this call creates; an existing row keeps its own.
 
     The root and course-level lookups need no lock of their own: the unique constraints hold one
     root per tag and one course-level group per tag and course, and ``get_or_create()`` recovers
     from a concurrent insert. The caller's tag lock is for ``_reject_duplicate_criterion()``. The delete path
-    relies on the same lock to keep this function's inserts out of its emptiness-check window.
+    relies on the same lock to keep the caller's inserts out of its emptiness-check window.
 
     An archived root is reactivated in place. Raises ValidationError (keyed "object_id") if the
     course-level group is archived.
@@ -471,7 +472,10 @@ def _create_leaf_group(
     root, _created = CompetencyCriteriaGroup.objects.get_or_create(
         tag=tag,
         parent=None,
-        defaults={"name": f"{tag.value} (root)"[:name_max_length]},
+        defaults={
+            "name": f"{tag.value} (root)"[:name_max_length],
+            "logic_operator": root_logic_operator,
+        },
     )
     if root.archived:
         # save(), not update(), so simple_history records the reactivation.
@@ -481,13 +485,34 @@ def _create_leaf_group(
         tag=tag,
         course=course_run,
         parent=root,
-        defaults={"name": f"{tag.value} — {course_run.title}"[:name_max_length]},
+        defaults={
+            "name": f"{tag.value} — {course_run.title}"[:name_max_length],
+            "logic_operator": course_logic_operator,
+        },
     )
     if course_level_group.archived:
         raise ValidationError({"object_id": _(
             "The course-level CompetencyCriteriaGroup for this competency and course is archived "
             "and no longer accepts new associations: group {group_id}."
         ).format(group_id=course_level_group.id)})
+    return course_level_group
+
+
+def _create_leaf_group(
+    tag: Tag,
+    course_run: CourseRun,
+    logic_operator: str | None = None,
+) -> CompetencyCriteriaGroup:
+    """
+    Return a fresh leaf CompetencyCriteriaGroup under ``tag``'s root/course-level groups.
+
+    Gets or creates the root and course-level groups with :func:`_get_or_create_course_level_group`, then
+    always creates a new leaf: a tag/course pair can hold more than one leaf, one per criterion.
+
+    The locking requirements and the ValidationError for an archived course-level group are those of
+    :func:`_get_or_create_course_level_group`.
+    """
+    course_level_group = _get_or_create_course_level_group(tag, course_run)
     return CompetencyCriteriaGroup.objects.create(
         tag=tag,
         course=None,
