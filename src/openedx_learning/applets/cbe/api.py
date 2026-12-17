@@ -26,7 +26,15 @@ from openedx_tagging.api import create_taxonomy, get_ancestor_tags, get_descenda
 from openedx_tagging.models import ObjectTag, Tag, Taxonomy
 from openedx_tagging.rules import ObjectTagPermissionItem, UserType
 
-from .criteria_file import COMPETENCY_CRITERIA_FILE_NAME, render_criteria_file
+from .criteria_file import (
+    COMPETENCY_CRITERIA_FILE_NAME,
+    CriteriaFileError,
+    FileCompetency,
+    FileCriterion,
+    FileGroup,
+    parse_criteria_file,
+    render_criteria_file,
+)
 from .data import CriterionDeletionResult, EffectiveRule, GradedObjectScore, GroupDeletionResult
 from .models import (
     CompetencyCourseRun,
@@ -40,7 +48,7 @@ from .models import (
     StudentCompetencyCriterionStatus,
 )
 from .rollup import roll_up_competency_statuses
-from .rule_payloads import evaluate_rule
+from .rule_payloads import evaluate_rule, validate_rule_payload
 from .statuses import raise_status
 
 __all__ = [
@@ -65,6 +73,7 @@ __all__ = [
     "get_competency_rule_profiles",
     "get_courses_with_live_criteria",
     "get_effective_competency_rule",
+    "import_competency_criteria_for_course",
     "is_competency_taxonomy",
     "record_graded_object_statuses",
     "resolve_competency_tag",
@@ -1283,6 +1292,261 @@ def export_competency_criteria_for_course(course_key: CourseKey, object_ids: Ite
         })
     competencies.sort(key=lambda c: (c["taxonomy_export_id"], c["tag_external_id"], c["tag_value"]))
     return render_criteria_file(competencies) if competencies else None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class _RulePlan:
+    """One rule to create: its block and the threshold it gets, either a profile or an override."""
+
+    object_id: str
+    rule_profile_id: int | None
+    rule_type_override: str | None
+    rule_payload_override: dict | None
+
+
+@dataclass(kw_only=True)
+class _GroupPlan:
+    """One group of the import plan. The top node stands for the course-level group."""
+
+    file_group: FileGroup
+    existing: CompetencyCriteriaGroup | None
+    rules: list[_RulePlan]
+    children: list[_GroupPlan]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ImportContext:
+    """What planning one competency's import reads from the destination."""
+
+    tag: Tag
+    run: CourseRun
+    profile: CompetencyRuleProfile | None
+    tagged_object_ids: frozenset[str]
+
+
+def _file_object_ids(group: FileGroup) -> set[str]:
+    """Return the object id of every criterion in ``group`` and below."""
+    object_ids = {criterion.object_id for criterion in group.criteria}
+    for child in group.groups:
+        object_ids |= _file_object_ids(child)
+    return object_ids
+
+
+def _plan_rule(
+    criterion: FileCriterion, target: CompetencyCriteriaGroup | None, context: _ImportContext,
+) -> _RulePlan | None:
+    """
+    Return the rule to create for ``criterion`` in ``target``, or None (logged) if it can't be imported.
+
+    ``target`` is the destination group, or None when the group doesn't exist yet.
+    """
+    where = f"a new group under tag {context.tag.id}" if target is None else f"group {target.id}"
+    if criterion.object_id not in context.tagged_object_ids:
+        log.info(
+            "Skipping the rule on %s in %s: the block is not tagged with the competency.", criterion.object_id, where,
+        )
+        return None
+    profile = context.profile
+    file_rule = (criterion.rule_type, criterion.rule_payload)
+    if profile is not None and file_rule == (profile.rule_type, profile.rule_payload):
+        return _RulePlan(
+            object_id=criterion.object_id, rule_profile_id=profile.id,
+            rule_type_override=None, rule_payload_override=None,
+        )
+    try:
+        validate_rule_payload(criterion.rule_type, criterion.rule_payload)
+    except ValidationError as exc:
+        log.info(
+            "Skipping the rule on %s in %s: its override is not accepted here: %s", criterion.object_id, where, exc,
+        )
+        return None
+    return _RulePlan(
+        object_id=criterion.object_id, rule_profile_id=None,
+        rule_type_override=criterion.rule_type, rule_payload_override=criterion.rule_payload,
+    )
+
+
+def _plan_children(
+    file_parent: FileGroup, destination: CompetencyCriteriaGroup | None, context: _ImportContext,
+) -> list[_GroupPlan]:
+    """
+    Return the plans for the child groups of ``file_parent``, leaving out any with no rule in or below it.
+
+    ``destination`` is the group ``file_parent`` maps to, or None when it doesn't exist yet.
+    """
+    # Matching file groups to existing ones comes later; until then a destination has no group to match.
+    assert destination is None, "importing into an existing group is not supported yet"
+    plans = []
+    for file_group in file_parent.groups:
+        existing: CompetencyCriteriaGroup | None = None
+        planned = (_plan_rule(criterion, existing, context) for criterion in file_group.criteria)
+        rules = [rule for rule in planned if rule is not None]
+        children = _plan_children(file_group, existing, context)
+        if rules or children:
+            plans.append(_GroupPlan(file_group=file_group, existing=existing, rules=rules, children=children))
+    return plans
+
+
+def _create_rules(
+    group: CompetencyCriteriaGroup, run: CourseRun, rules: list[_RulePlan],
+) -> int:
+    """Create ``rules`` on ``group``, and return how many."""
+    for rule in rules:
+        create_competency_criterion(
+            group, rule.object_id, run,
+            rule_profile_id=rule.rule_profile_id,
+            rule_type_override=rule.rule_type_override,
+            rule_payload_override=rule.rule_payload_override,
+        )
+    return len(rules)
+
+
+def _write_children(
+    tag: Tag, run: CourseRun, parent: CompetencyCriteriaGroup, plans: list[_GroupPlan],
+) -> tuple[int, int]:
+    """Create the groups and rules of ``plans`` under ``parent``, parent first; return how many of each."""
+    groups = rules = 0
+    for plan in plans:
+        group = plan.existing
+        if group is None:
+            group = CompetencyCriteriaGroup.objects.create(
+                tag=tag, course=None, parent=parent, name=plan.file_group.name,
+                ordering=plan.file_group.ordering, logic_operator=plan.file_group.logic_operator,
+            )
+            groups += 1
+        rules += _create_rules(group, run, plan.rules)
+        child_groups, child_rules = _write_children(tag, run, group, plan.children)
+        groups += child_groups
+        rules += child_rules
+    return groups, rules
+
+
+def _import_competency(tag: Tag, run: CourseRun, competency: FileCompetency) -> tuple[int, int] | None:
+    """
+    Create the groups and rules ``competency`` states in ``run``, and return how many of each.
+
+    Return None, creating nothing, when a taxonomy relative of ``tag`` already has a live rule in ``run``.
+    Must run inside the transaction holding the tag and course-run locks.
+    """
+    relative_ids = _get_ancestor_and_descendant_tag_ids(tag)
+    if relative_ids and get_courses_with_live_criteria(relative_ids, course=run):
+        log.info("Skipping competency %s: a taxonomy relative already has a live rule in %s.", tag.id, run.course_key)
+        return None
+    assert tag.taxonomy_id is not None
+    tagged_object_ids = ObjectTag.objects.unarchived().filter(
+        tag=tag, object_id__in=_file_object_ids(competency.course_group),
+    ).values_list("object_id", flat=True)
+    context = _ImportContext(
+        tag=tag, run=run, profile=_get_applicable_rule_profile(tag.taxonomy_id),
+        tagged_object_ids=frozenset(tagged_object_ids),
+    )
+    planned = (_plan_rule(criterion, None, context) for criterion in competency.course_group.criteria)
+    top = _GroupPlan(
+        file_group=competency.course_group, existing=None,
+        rules=[rule for rule in planned if rule is not None],
+        children=_plan_children(competency.course_group, None, context),
+    )
+    if not top.rules and not top.children:
+        log.info("Competency %s has no rule to import into %s.", tag.id, run.course_key)
+        return 0, 0
+    course_group = _get_or_create_course_level_group(
+        tag, run,
+        root_logic_operator=competency.root_logic_operator,
+        course_logic_operator=competency.course_group.logic_operator,
+    )
+    rules = _create_rules(course_group, run, top.rules)
+    groups, child_rules = _write_children(tag, run, course_group, top.children)
+    return groups, rules + child_rules
+
+
+def _resolve_competency_tag(competency: FileCompetency) -> Tag | None:
+    """Return the live competency Tag ``competency`` names, or None (logged) if this instance has none."""
+    taxonomy = tagging_api.get_taxonomy_by_export_id(competency.taxonomy_export_id)
+    if taxonomy is None or not is_competency_taxonomy(taxonomy):
+        log.info("Skipping competency %r: no live competency taxonomy %r.", competency.tag_external_id,
+                 competency.taxonomy_export_id)
+        return None
+    try:
+        tag = taxonomy.tag_for_external_id(competency.tag_external_id)
+    except (Tag.DoesNotExist, ValueError) as exc:
+        log.info("Skipping competency %r: taxonomy %r has no such tag: %s", competency.tag_external_id,
+                 competency.taxonomy_export_id, exc)
+        return None
+    if tag.archived:
+        log.info("Skipping competency %r: its tag is archived.", competency.tag_external_id)
+        return None
+    return tag
+
+
+def _resolve_competencies(competencies: list[FileCompetency]) -> tuple[list[tuple[Tag, FileCompetency]], int]:
+    """Return the competencies that resolve to a Tag, in file order, and how many were skipped."""
+    resolved = [(_resolve_competency_tag(competency), competency) for competency in competencies]
+    counts: dict[int, int] = {}
+    for tag, _competency in resolved:
+        if tag is not None:
+            counts[tag.id] = counts.get(tag.id, 0) + 1
+    kept = []
+    for tag, competency in resolved:
+        if tag is not None and counts[tag.id] > 1:
+            log.info(
+                "Skipping competency %r: the file lists tag %s more than once.", competency.tag_external_id, tag.id,
+            )
+        elif tag is not None:
+            kept.append((tag, competency))
+    return kept, len(competencies) - len(kept)
+
+
+def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes) -> None:
+    """
+    Add the competency criteria in a course export's criteria file to the course run ``course_key`` names.
+
+    UNSTABLE: the criteria-authoring family is incomplete, so this function's signature may change
+    without a deprecation cycle. The ``version`` in the file is the stable contract.
+
+    Creates the groups and rules the file states for each competency that has no live rule in the run, and
+    leaves every existing group and rule alone, except that an archived root group is reactivated.
+    The blocks must already carry the competency's tag, as a tags import leaves them. This function
+    never changes learner status, Tags, or ObjectTags. A competency the destination can't take, a group or rule that
+    can't be imported, and a competency whose taxonomy relative already has a live rule in the run are skipped
+    and logged at info level, and the import logs one info summary line.
+
+    Each competency is imported in its own transaction. An unreadable file, a file of a newer version, or an
+    unknown course run logs one warning and imports nothing. Every other error propagates, and rolls back only
+    the competency it happened in. This function does no permission check.
+
+    :param course_key: the course run to import into.
+    :param contents: the bytes of the criteria file.
+    """
+    try:
+        competencies = parse_criteria_file(contents, course_key)
+    except CriteriaFileError as exc:
+        log.warning("Not importing competency criteria into %s: %s", course_key, exc)
+        return
+    try:
+        run = get_course_run(course_key)
+    except CourseRun.DoesNotExist:
+        log.warning("Not importing competency criteria: no course run %s.", course_key)
+        return
+    resolved, skipped = _resolve_competencies(competencies)
+    groups = rules = 0
+    for tag, competency in resolved:
+        with transaction.atomic():
+            # The tag lock, then the course-run lock, in the order associate_competency_criterion() takes
+            # them. Both serialize the dominance and duplicate checks, which are check-then-act that no
+            # database constraint covers.
+            Tag.objects.select_for_update().get(pk=tag.pk)
+            CompetencyCourseRun.objects.get_or_create(course_run=run)
+            CompetencyCourseRun.objects.select_for_update().get(pk=run.pk)
+            counts = _import_competency(tag, run, competency)
+        if counts is None:
+            skipped += 1
+        else:
+            groups += counts[0]
+            rules += counts[1]
+    log.info(
+        "Imported competency criteria into %s: created %d groups and %d rules, skipped %d competencies.",
+        course_key, groups, rules, skipped,
+    )
 
 
 def record_graded_object_statuses(*, user_id: int, scores: Sequence[GradedObjectScore]) -> int:
