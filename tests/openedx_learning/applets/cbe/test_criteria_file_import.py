@@ -1305,3 +1305,44 @@ def test_new_root_and_course_level_group_keep_a_null_file_operator(caplog, tag, 
         "groups": [_essays(["s1"])],
     }
     assert _api_log(caplog) == [_summary(course_run, 1, 1)]
+
+
+def test_null_stored_operators_count_as_or_against_a_file_that_says_or(caplog, tag, course_run, default_rule_profile):
+    caplog.set_level(logging.INFO)
+    _existing_group(tag, course_run, "s1", profile=default_rule_profile)
+    CompetencyCriteriaGroup.objects.filter(tag=tag, course=course_run).update(logic_operator=None)
+    CompetencyCriteriaGroup.objects.filter(tag=tag, parent=None).update(logic_operator=None)
+    _tag_blocks(tag, course_run, "s2")
+    groups_before = list(CompetencyCriteriaGroup.objects.order_by("pk").values())
+    history_before = _history_per_row()
+    _import(course_run, _competency(
+        tag, _group(_criterion("s1"), _criterion("s2")), root_operator="OR", course_operator="OR",
+    ))
+    assert list(CompetencyCriteriaGroup.objects.order_by("pk").values()) == groups_before
+    _assert_history_kept(history_before)
+    assert _snapshot(tag, course_run) == {
+        "name": f"{tag.value} — {course_run.title}", "logic_operator": None, "criteria": [],
+        "groups": [_essays(["s1", "s2"])],
+    }
+    assert _api_log(caplog) == [_summary(course_run, 0, 1)]
+
+
+def test_stored_and_differs_from_a_null_file_course_level_operator(caplog, tag, course_run, default_rule_profile):
+    caplog.set_level(logging.INFO)
+    _existing_group(tag, course_run, "s1", profile=default_rule_profile)
+    course_level = CompetencyCriteriaGroup.objects.get(tag=tag, course=course_run)
+    _tag_blocks(tag, course_run, "s2")
+    groups_before = list(CompetencyCriteriaGroup.objects.order_by("pk").values())
+    history_before = _history_per_row()
+    _import(course_run, _competency(tag, _group(_criterion("s1"), _criterion("s2")), course_operator=None))
+    assert list(CompetencyCriteriaGroup.objects.order_by("pk").values()) == groups_before
+    _assert_history_kept(history_before)
+    assert _snapshot(tag, course_run) == {
+        "name": f"{tag.value} — {course_run.title}", "logic_operator": "AND", "criteria": [],
+        "groups": [_essays(["s1", "s2"])],
+    }
+    assert _api_log(caplog) == [
+        (logging.INFO,
+         f"Keeping the course-level group {course_level.id} as it is: its operator is AND and the file has None."),
+        _summary(course_run, 0, 1),
+    ]

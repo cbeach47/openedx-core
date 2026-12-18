@@ -164,9 +164,9 @@ The course-level group and the root
 
 They are created only when there is something to add to them. A new root takes the file's ``root_logic_operator``, and
 a new course-level group takes the course group's ``logic_operator`` and the name authoring gives it. An existing one
-keeps its own values, and the import logs it when its operator differs from the file's. An archived root is made
-live again, and only when a rule is added. An archived course-level group is not made live again, and its competency
-is skipped.
+keeps its own values, and the import logs it when its operator differs from the file's, where a null operator counts
+as ``OR``. An archived root is made live again, and only when a rule is added. An archived course-level group is not
+made live again, and its competency is skipped.
 
 Errors
 ~~~~~~

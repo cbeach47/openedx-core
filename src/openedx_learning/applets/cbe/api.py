@@ -1577,8 +1577,12 @@ def _write_groups(
 
 
 def _log_operator_difference(label: str, existing: CompetencyCriteriaGroup, file_operator: str | None) -> None:
-    """Log, at info level, that the operator of the existing ``label`` group differs from the file's."""
-    if existing.logic_operator != file_operator:
+    """
+    Log, at info level, that the operator of the existing ``label`` group differs from the file's.
+
+    A null operator on either side counts as OR, as grading treats it. The message shows the raw values.
+    """
+    if (existing.logic_operator or LogicOperator.OR) != (file_operator or LogicOperator.OR):
         log.info(
             "Keeping the %s %s as it is: its operator is %s and the file has %s.",
             label, existing.id, existing.logic_operator, file_operator,
@@ -1683,7 +1687,8 @@ def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes
     its competency is skipped.
     Existing groups and rules are never changed or removed, except that an archived root group is reactivated.
     A new group below the course level takes the file group's operator, or OR when that is null, as authoring does.
-    The import logs where an existing group's, course-level group's, or root group's operator differs from the file's.
+    The import logs where an existing group's, course-level group's, or root group's operator differs from the file's,
+    and a null operator counts as OR in these comparisons.
     A competency whose course-level group is archived is skipped, as is a rule whose archived counterpart sits in
     the matching group. The blocks must already carry the competency's tag, as a tags import leaves them. This
     function never changes learner status, Tags, or ObjectTags. A competency the destination can't take, a group

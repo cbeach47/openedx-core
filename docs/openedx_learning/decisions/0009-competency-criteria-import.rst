@@ -67,8 +67,8 @@ Decision
 5. **An archived counterpart blocks the group that holds it.** If the file's rule belongs in the group that already
    holds an archived rule for the same block, it is skipped and logged, as #717 does for authoring. A rule that
    lands in a different group or a new one is created fresh. The architect decided this on #696 on 2026-12-15
-   (`comment <https://github.com/openedx/openedx-core/issues/696#issuecomment-7745560108>`__). The ticket's scenario,
-   which puts the new rule in the group of its file siblings, should be updated to match.
+   (`comment <https://github.com/openedx/openedx-core/issues/696#issuecomment-7745560108>`__), and the ticket's
+   scenario was updated to match.
 
 6. **One transaction per competency, with locks.** Each competency is imported in its own ``transaction.atomic()``,
    which takes the ``Tag`` row lock and then the ``CompetencyCourseRun`` row lock, the order
