@@ -111,15 +111,32 @@ def _parse_criterion(value: Any, course_key: CourseKey) -> FileCriterion:
     return FileCriterion(object_id=object_id, rule_type=rule_type, rule_payload=rule_payload)
 
 
-def _parse_criteria(entries: list[Any], course_key: CourseKey) -> tuple[FileCriterion, ...]:
-    """Return the criteria in ``entries``, skipping and logging each one that breaks a rule."""
-    criteria: list[FileCriterion] = []
+def _parse_criteria(
+    entries: list[Any], course_key: CourseKey, list_label: str, competency: str,
+) -> tuple[FileCriterion, ...]:
+    """
+    Return the criteria in ``entries``, skipping and logging each one that breaks a rule.
+
+    Of several criteria for one block, only the first is kept, as authoring allows one rule per block in a group.
+    The log of a dropped duplicate names the list with ``list_label``, such as ``"group 'Essays'"`` or
+    ``"the course-level criteria"``, and the competency with ``competency``, its ``tag_external_id``.
+    """
+    criteria: dict[str, FileCriterion] = {}
     for entry in entries:
         try:
-            criteria.append(_parse_criterion(entry, course_key))
+            criterion = _parse_criterion(entry, course_key)
         except _InvalidEntry as exc:
             log.info("Skipping a criterion in the competency criteria file due to a failed parse: %s", exc)
-    return tuple(criteria)
+            continue
+        if criterion.object_id in criteria:
+            log.info(
+                "Skipping a criterion in the competency criteria file due to a duplicate: block %s is listed "
+                "more than once in %s of competency %r, and only the first is kept.",
+                criterion.object_id, list_label, competency,
+            )
+        else:
+            criteria[criterion.object_id] = criterion
+    return tuple(criteria.values())
 
 
 def _optional_list(entry: dict[str, Any], key: str) -> list[Any]:
@@ -129,8 +146,13 @@ def _optional_list(entry: dict[str, Any], key: str) -> list[Any]:
     return value
 
 
-def _parse_group(value: Any, course_key: CourseKey) -> FileGroup:
-    """Return the group ``value`` states, with everything below it, or raise ``_InvalidEntry``."""
+def _parse_group(value: Any, course_key: CourseKey, competency: str, *, course_level: bool = False) -> FileGroup:
+    """
+    Return the group ``value`` states, with everything below it, or raise ``_InvalidEntry``.
+
+    ``competency`` is the competency's ``tag_external_id``, and ``course_level`` is true when ``value`` is its
+    course-level group. Both are used only to name the list in the log of a dropped duplicate.
+    """
     entry = _require_object(value, "group")
     name = _require_str(entry, "name")
     if len(name) > _MAX_GROUP_NAME_LENGTH:
@@ -144,23 +166,31 @@ def _parse_group(value: Any, course_key: CourseKey) -> FileGroup:
     logic_operator = _require_logic_operator(entry, "logic_operator")
     child_entries = _optional_list(entry, "groups")
     criterion_entries = _optional_list(entry, "criteria")
+    list_label = "the course-level criteria" if course_level else f"group {name!r}"
     return FileGroup(
         name=name,
         ordering=ordering,
         logic_operator=logic_operator,
-        criteria=_parse_criteria(criterion_entries, course_key),
-        groups=tuple(_parse_group(child, course_key) for child in child_entries),
+        criteria=_parse_criteria(criterion_entries, course_key, list_label, competency),
+        groups=tuple(_parse_group(child, course_key, competency) for child in child_entries),
     )
 
 
 def _parse_competency(value: Any, course_key: CourseKey) -> FileCompetency:
     """Return the competency ``value`` states, or raise ``_InvalidEntry``."""
     entry = _require_object(value, "competency")
+    taxonomy_export_id = _require_str(entry, "taxonomy_export_id")
+    tag_external_id = _require_str(entry, "tag_external_id")
+    root_logic_operator = _require_logic_operator(entry, "root_logic_operator")
+    course_group = _parse_group(entry.get("course_group"), course_key, tag_external_id, course_level=True)
+    for group in course_group.groups:
+        if group.groups:
+            raise _InvalidEntry(f"group {group.name!r} has child groups, which authoring can't create")
     return FileCompetency(
-        taxonomy_export_id=_require_str(entry, "taxonomy_export_id"),
-        tag_external_id=_require_str(entry, "tag_external_id"),
-        root_logic_operator=_require_logic_operator(entry, "root_logic_operator"),
-        course_group=_parse_group(entry.get("course_group"), course_key),
+        taxonomy_export_id=taxonomy_export_id,
+        tag_external_id=tag_external_id,
+        root_logic_operator=root_logic_operator,
+        course_group=course_group,
     )
 
 
@@ -196,7 +226,8 @@ def parse_criteria_file(contents: bytes, course_key: CourseKey) -> list[FileComp
     Raise ``CriteriaFileError`` if the file can't be read as a whole: it isn't JSON, its top level or
     ``version`` or ``competencies`` is malformed, or its ``version`` is newer than this instance reads.
     A competency that breaks a rule, at any depth of its group tree, is skipped and logged at info. A
-    criterion that breaks a rule is skipped and logged on its own, and its competency is kept.
+    criterion that breaks a rule, or repeats a block already in its list, is skipped and logged on its own, and its
+    competency is kept.
     """
     parsed: list[FileCompetency] = []
     for entry in _load_document(contents):

@@ -186,6 +186,10 @@ ORDERING_REASON = "'ordering' is not an integer from 0 to 2147483647"
         _competency(course_group=_course_group(groups=[_group(name="x" * 256)])),
         f"group name {'x' * 50!r}... is 256 characters, longer than 255",
     ),
+    (
+        _competency(course_group=_course_group(groups=[_group(groups=[_group(name="Inner")])])),
+        "group 'Essays' has child groups, which authoring can't create",
+    ),
     (_competency(course_group=_course_group(groups=[_group(ordering=-1)])), ORDERING_REASON),
     (_competency(course_group=_course_group(groups=[_group(ordering=2147483648)])), ORDERING_REASON),
     (_competency(course_group=_course_group(groups=[_group(ordering=True)])), ORDERING_REASON),
@@ -205,3 +209,32 @@ def test_malformed_competency_skips_only_itself(bad, reason, caplog):
         parsed = _parse(competencies)
     assert [c.tag_external_id for c in parsed] == ["a", "c"]
     assert _skip_messages(caplog) == [COMPETENCY_SKIP + reason]
+
+
+DUPLICATE_SKIP = "Skipping a criterion in the competency criteria file due to a duplicate: "
+S2_ID = "block-v1:Org1+Python100+Fall2026+type@sequential+block@s2"
+LOWER_PAYLOAD = {"op": "gte", "scale": "percent", "value": 0.5}
+
+
+@pytest.mark.parametrize("level", ["group", "course_level"])
+def test_block_listed_twice_keeps_the_first_and_logs_the_rest(level, caplog):
+    first = _criterion(block_id="s2")
+    repeat = _criterion(block_id="s2", rule={"source": "override", "rule_type": "Grade", "rule_payload": LOWER_PAYLOAD})
+    criteria = [_criterion(block_id="s1"), first, repeat, _criterion(block_id="s3")]
+    if level == "group":
+        course_group = _course_group(groups=[_group(criteria=criteria)])
+        where = "group 'Essays'"
+    else:
+        course_group = _course_group(criteria=criteria)
+        where = "the course-level criteria"
+    with caplog.at_level(logging.INFO):
+        competencies = _parse([_competency(course_group=course_group)])
+    assert len(competencies) == 1
+    competency = competencies[0]
+    parsed = competency.course_group.groups[0].criteria if level == "group" else competency.course_group.criteria
+    assert [c.object_id.rsplit("@", 1)[-1] for c in parsed] == ["s1", "s2", "s3"]
+    assert parsed[1] == FileCriterion(object_id=S2_ID, rule_type="Grade", rule_payload=PAYLOAD)
+    assert _skip_messages(caplog) == [
+        DUPLICATE_SKIP + f"block {S2_ID} is listed more than once in {where} of competency 'writing-poetry', "
+        "and only the first is kept.",
+    ]
