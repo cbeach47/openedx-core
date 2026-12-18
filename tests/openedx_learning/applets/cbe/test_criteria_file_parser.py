@@ -58,8 +58,12 @@ def _bytes(doc: Any) -> bytes:
     return json.dumps(doc).encode()
 
 
-def _parse(competencies: list[Any]) -> list[FileCompetency]:
+def _parse_counted(competencies: list[Any]) -> tuple[list[FileCompetency], int]:
     return parse_criteria_file(_bytes({"version": 1, "competencies": competencies}), COURSE_KEY)
+
+
+def _parse(competencies: list[Any]) -> list[FileCompetency]:
+    return _parse_counted(competencies)[0]
 
 
 def test_parses_nested_file():
@@ -77,7 +81,7 @@ def test_parses_nested_file():
 
 def test_reads_what_render_criteria_file_writes():
     text = render_criteria_file([_competency(tag_value="Écrire")])
-    assert len(parse_criteria_file(text.encode("ascii"), COURSE_KEY)) == 1
+    assert len(parse_criteria_file(text.encode("ascii"), COURSE_KEY)[0]) == 1
 
 
 def test_null_operators_and_empty_names_are_kept():
@@ -97,7 +101,7 @@ def test_unknown_keys_are_ignored():
     group = _group(extra=3, criteria=[criterion])
     course_group = {"name": "Course level", "ordering": 0, "logic_operator": None, "groups": [group], "extra": 4}
     doc = {"version": 1, "competencies": [_competency(extra=5, course_group=course_group)], "extra": 6}
-    assert parse_criteria_file(_bytes(doc), COURSE_KEY) == plain
+    assert parse_criteria_file(_bytes(doc), COURSE_KEY) == (plain, 0)
 
 
 @pytest.mark.parametrize("contents, reason", [
@@ -163,7 +167,7 @@ def test_malformed_criterion_skips_only_itself(bad, reason, caplog):
     competency = competencies[0]
     [parsed_group] = competency.course_group.groups
     assert [c.object_id.rsplit("@", 1)[-1] for c in parsed_group.criteria] == ["s1", "s3"]
-    assert _skip_messages(caplog) == [CRITERION_SKIP + reason]
+    assert _skip_messages(caplog) == [CRITERION_SKIP + reason + " (in group 'Essays' of competency 'writing-poetry')"]
 
 
 def _course_group(**changes: Any) -> dict[str, Any]:
@@ -179,6 +183,7 @@ ORDERING_REASON = "'ordering' is not an integer from 0 to 2147483647"
     (_competency(root_logic_operator="XOR"), "'root_logic_operator' is missing or not 'AND', 'OR', or null"),
     (_competency(root_logic_operator=REMOVE), "'root_logic_operator' is missing or not 'AND', 'OR', or null"),
     (_competency(taxonomy_export_id=None), "'taxonomy_export_id' is not a string"),
+    (_competency(tag_external_id=None), "'tag_external_id' is not a string"),
     (_competency(course_group=[]), "group is not an object"),
     (_competency(course_group=_course_group(logic_operator="XOR")), LOGIC_OPERATOR_REASON),
     (_competency(course_group=_course_group(logic_operator=REMOVE)), LOGIC_OPERATOR_REASON),
@@ -206,9 +211,11 @@ ORDERING_REASON = "'ordering' is not an integer from 0 to 2147483647"
 def test_malformed_competency_skips_only_itself(bad, reason, caplog):
     competencies = [_competency(tag_external_id="a"), bad, _competency(tag_external_id="c")]
     with caplog.at_level(logging.INFO):
-        parsed = _parse(competencies)
+        parsed, skipped = _parse_counted(competencies)
     assert [c.tag_external_id for c in parsed] == ["a", "c"]
-    assert _skip_messages(caplog) == [COMPETENCY_SKIP + reason]
+    assert skipped == 1
+    context = "" if isinstance(bad, str) or bad["tag_external_id"] is None else " (competency 'writing-poetry')"
+    assert _skip_messages(caplog) == [COMPETENCY_SKIP + reason + context]
 
 
 DUPLICATE_SKIP = "Skipping a criterion in the competency criteria file due to a duplicate: "
@@ -237,4 +244,41 @@ def test_block_listed_twice_keeps_the_first_and_logs_the_rest(level, caplog):
     assert _skip_messages(caplog) == [
         DUPLICATE_SKIP + f"block {S2_ID} is listed more than once in {where} of competency 'writing-poetry', "
         "and only the first is kept.",
+    ]
+
+
+def test_deeply_nested_groups_skip_only_their_competency(caplog):
+    depth = 600
+    group = '{"name": "x", "ordering": 0, "logic_operator": null, "groups": %s}'
+    nested = "[]"
+    for _ in range(depth):
+        nested = "[" + group % nested + "]"
+    course_group = f'{{"name": "Course level", "ordering": 0, "logic_operator": null, "groups": {nested}}}'
+    deep_competency = (
+        '{"taxonomy_export_id": "nursing-v1", "tag_external_id": "deep", "tag_value": "Deep", '
+        f'"root_logic_operator": null, "course_group": {course_group}}}'
+    )
+    contents = (
+        f'{{"version": 1, "competencies": [{json.dumps(_competency(tag_external_id="a"))}, {deep_competency}, '
+        f'{json.dumps(_competency(tag_external_id="c"))}]}}'
+    ).encode()
+    with caplog.at_level(logging.INFO):
+        parsed, skipped = parse_criteria_file(contents, COURSE_KEY)
+    assert [c.tag_external_id for c in parsed] == ["a", "c"]
+    assert skipped == 1
+    assert _skip_messages(caplog) == [COMPETENCY_SKIP + "its groups are nested too deeply to read (competency 'deep')"]
+
+
+def test_deeply_nested_document_is_unreadable():
+    with pytest.raises(CriteriaFileError, match="^the file is nested too deeply to read$"):
+        parse_criteria_file(b'{"a":' * 100000, COURSE_KEY)
+
+
+def test_malformed_course_level_criterion_log_names_its_list(caplog):
+    course_group = _course_group(groups=[], criteria=[_criterion(block_id="s1"), _criterion(block_id=7)])
+    with caplog.at_level(logging.INFO):
+        competencies = _parse([_competency(course_group=course_group)])
+    assert [c.object_id.rsplit("@", 1)[-1] for c in competencies[0].course_group.criteria] == ["s1"]
+    assert _skip_messages(caplog) == [
+        CRITERION_SKIP + "'block_id' is not a string (in the course-level criteria of competency 'writing-poetry')",
     ]

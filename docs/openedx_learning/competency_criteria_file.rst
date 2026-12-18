@@ -66,8 +66,8 @@ What is skipped
 
 Each skip is logged at info level, except that a present rule whose threshold equals the file's is skipped silently.
 The import ends with one info line that counts the groups and rules it created
-and the competencies it skipped. The count leaves out a competency that doesn't follow the format or has a nested
-group, because the parser drops it before the import counts, but its skip is still logged.
+and the competencies it skipped. The count includes the competencies the parser drops before the import resolves
+the rest: one that doesn't follow the format, has a nested group, or is nested too deeply to read.
 
 A competency is skipped whole when:
 
@@ -77,6 +77,7 @@ A competency is skipped whole when:
 - it doesn't follow the format: a missing or mistyped key, a group name longer than 255 characters, an ``ordering``
   outside 0 to 2147483647, or a ``logic_operator`` that is not ``"AND"``, ``"OR"``, or ``null``;
 - it has a group nested inside one of the course-level group's groups, which authoring can't create;
+- its groups are nested too deeply for the parser to read;
 - the run's course-level group for it is archived;
 - a tag above or below it in the taxonomy already has a live rule in the run. This includes a tag the same import
   has just added rules for.
@@ -117,7 +118,8 @@ rule for a block the file group names:
 
 - With exactly one match, the missing rules are added to it. The matched group keeps its own name, operator, and
   ordering, and the import logs when its name or operator differs from the file's.
-- With no match, a new group is created with the file group's name, ordering, and operator.
+- With no match, a new group is created with the file group's name and ordering, and its operator, or ``OR`` when the
+  file's operator is ``null``, as authoring does.
 - With two or more matches, the file group is skipped whole. This also happens on a re-import when the same block
   has rules in two groups of the run, which authoring allows.
 
@@ -162,15 +164,17 @@ The course-level group and the root
 
 They are created only when there is something to add to them. A new root takes the file's ``root_logic_operator``, and
 a new course-level group takes the course group's ``logic_operator`` and the name authoring gives it. An existing one
-keeps its own values. An archived root is made live again, and only when a rule is added. An archived course-level
-group is not made live again, and its competency is skipped.
+keeps its own values, and the import logs it when its operator differs from the file's. An archived root is made
+live again, and only when a rule is added. An archived course-level group is not made live again, and its competency
+is skipped.
 
 Errors
 ~~~~~~
 
 The function logs one warning and imports nothing when the bytes are not JSON, when the top level is not an object,
 when ``version`` or ``competencies`` is missing or malformed, when ``version`` is newer than
-``CRITERIA_FILE_VERSION``, or when the course run is unknown. Keys it does not know are ignored.
+``CRITERIA_FILE_VERSION``, when the file is nested so deeply that it can't be read, or when the course run is
+unknown. Keys it does not know are ignored.
 
 It imports each competency in its own transaction, so a failure that is not one of the skips above propagates and
 rolls back only that competency. Competencies imported before it stay, the ones after it are not attempted, the

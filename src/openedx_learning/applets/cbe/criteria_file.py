@@ -118,7 +118,7 @@ def _parse_criteria(
     Return the criteria in ``entries``, skipping and logging each one that doesn't follow the format.
 
     Of several criteria for one block, only the first is kept, as authoring allows one rule per block in a group.
-    The log of a dropped duplicate names the list with ``list_label``, such as ``"group 'Essays'"`` or
+    The log of each dropped criterion names the list with ``list_label``, such as ``"group 'Essays'"`` or
     ``"the course-level criteria"``, and the competency with ``competency``, its ``tag_external_id``.
     """
     criteria: dict[str, FileCriterion] = {}
@@ -126,7 +126,11 @@ def _parse_criteria(
         try:
             criterion = _parse_criterion(entry, course_key)
         except _InvalidEntry as exc:
-            log.info("Skipping a criterion in the competency criteria file due to a failed parse: %s", exc)
+            log.info(
+                "Skipping a criterion in the competency criteria file due to a failed parse: %s "
+                "(in %s of competency %r)",
+                exc, list_label, competency,
+            )
             continue
         if criterion.object_id in criteria:
             log.info(
@@ -151,7 +155,7 @@ def _parse_group(value: Any, course_key: CourseKey, competency: str, *, course_l
     Return the group ``value`` states, with everything below it, or raise ``_InvalidEntry``.
 
     ``competency`` is the competency's ``tag_external_id``, and ``course_level`` is true when ``value`` is its
-    course-level group. Both are used only to name the list in the log of a dropped duplicate.
+    course-level group. Both are used only to name the list in the log of a dropped criterion.
     """
     entry = _require_object(value, "group")
     name = _require_str(entry, "name")
@@ -200,6 +204,8 @@ def _load_document(contents: bytes) -> list[Any]:
         document = json.loads(contents)
     except ValueError as exc:
         raise CriteriaFileError(f"the file is not valid JSON: {exc}") from exc
+    except RecursionError as exc:
+        raise CriteriaFileError("the file is nested too deeply to read") from exc
     if not isinstance(document, dict):
         raise CriteriaFileError("the top level of the file is not an object")
     version: Any = document.get("version")
@@ -217,22 +223,37 @@ def _load_document(contents: bytes) -> list[Any]:
     return competencies
 
 
-def parse_criteria_file(contents: bytes, course_key: CourseKey) -> list[FileCompetency]:
+def _log_skipped_competency(entry: Any, reason: object) -> None:
+    """Log that the competency ``entry`` was skipped for ``reason``, naming it when it has a ``tag_external_id``."""
+    tag_external_id = entry.get("tag_external_id") if isinstance(entry, dict) else None
+    context = f" (competency {tag_external_id!r})" if isinstance(tag_external_id, str) else ""
+    log.info("Skipping a competency in the competency criteria file due to a failed parse: %s%s", reason, context)
+
+
+def parse_criteria_file(contents: bytes, course_key: CourseKey) -> tuple[list[FileCompetency], int]:
     """
-    Return the competencies in the criteria file ``contents``, in file order.
+    Return the competencies in the criteria file ``contents``, in file order, and how many competencies were skipped.
 
     Block ``object_id`` values are usage keys built under ``course_key``. Unknown keys are ignored.
 
-    Raise ``CriteriaFileError`` if the file can't be read as a whole: it isn't JSON, its top level or
-    ``version`` or ``competencies`` is malformed, or its ``version`` is newer than this instance reads.
-    A competency that doesn't follow the format at any depth of its group tree, or that has a group nested inside
-    one of the course-level group's groups, is skipped and logged at info. A criterion that doesn't follow the format,
-    or repeats a block already in its list, is skipped and logged on its own, and its competency is kept.
+    Raise ``CriteriaFileError`` if the file can't be read as a whole: it isn't JSON, it is nested too deeply to
+    read, its top level or ``version`` or ``competencies`` is malformed, or its ``version`` is newer than this
+    instance reads.
+    A competency that doesn't follow the format at any depth of its group tree, whose groups are nested too deeply
+    to read, or that has a group nested inside one of the course-level group's groups, is skipped and logged at
+    info, and counted in the number returned. A criterion that doesn't follow the format, or repeats a block
+    already in its list, is skipped and logged on its own. Its competency is kept, so it doesn't add to the number
+    returned.
     """
     parsed: list[FileCompetency] = []
+    skipped = 0
     for entry in _load_document(contents):
         try:
             parsed.append(_parse_competency(entry, course_key))
         except _InvalidEntry as exc:
-            log.info("Skipping a competency in the competency criteria file due to a failed parse: %s", exc)
-    return parsed
+            _log_skipped_competency(entry, exc)
+            skipped += 1
+        except RecursionError:
+            _log_skipped_competency(entry, "its groups are nested too deeply to read")
+            skipped += 1
+    return parsed, skipped

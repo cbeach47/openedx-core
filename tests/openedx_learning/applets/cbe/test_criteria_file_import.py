@@ -127,9 +127,12 @@ def test_new_course_recreates_groups_and_rules(tag, course_run):
 
 def test_import_reuses_the_tags_import_object_tags(tag, course_run):
     _tag_blocks(tag, course_run, "s1", "s2")
-    before = ObjectTag.objects.count()
+    object_tags_before = list(ObjectTag.objects.order_by("pk").values())
     _import(course_run, _competency(tag, _group(_criterion("s1"), _criterion("s2"))))
-    assert ObjectTag.objects.count() == before
+    assert list(ObjectTag.objects.order_by("pk").values()) == object_tags_before
+    assert [(rule.object_tag_id, rule.object_tag.object_id) for rule in CompetencyCriterion.objects.order_by("pk")] == [
+        (row["id"], usage_key(course_run, block_id)) for row, block_id in zip(object_tags_before, ["s1", "s2"])
+    ]
 
 
 @pytest.mark.parametrize("source, file_value, destination_value, expect_profile", [
@@ -404,6 +407,8 @@ def _existing_group(
 ) -> CompetencyCriteriaGroup:
     """Create a live bottom-tier group holding one live rule per block, on the block's own ObjectTag."""
     group = _create_leaf_group(tag, run, operator)
+    # The course-level group matches the file's default operator, so only a test about operators sees a difference.
+    CompetencyCriteriaGroup.objects.filter(tag=tag, course=run).update(logic_operator="AND")
     group.name = name
     group.ordering = ordering
     group.save()
@@ -498,13 +503,13 @@ def test_missing_rule_joins_its_siblings_group(caplog, *, tag, course_run, defau
     caplog.set_level(logging.INFO)
     group = _existing_group(tag, course_run, "s1", "s2", "s3", profile=default_rule_profile)
     status = _status(_criterion_of(group, "s1"), user, now)
-    status_before = list(StudentCompetencyCriterionStatus.objects.filter(pk=status.pk).values())
+    status_before = list(StudentCompetencyCriterionStatus.objects.filter(pk=status.pk).order_by("pk").values())
     _tag_blocks(tag, course_run, "s4")
     history_before = _history_per_row()
     _import(course_run, _competency(tag, _group(*(_criterion(f"s{i}") for i in range(1, 5)))))
     assert _snapshot(tag, course_run)["groups"] == [_essays(["s1", "s2", "s3", "s4"])]
     assert CompetencyCriteriaGroup.objects.filter(tag=tag, name="Essays").get().id == group.id
-    assert list(StudentCompetencyCriterionStatus.objects.filter(pk=status.pk).values()) == status_before
+    assert list(StudentCompetencyCriterionStatus.objects.filter(pk=status.pk).order_by("pk").values()) == status_before
     _assert_history_kept(history_before)
     assert _api_log(caplog) == [_summary(course_run, 0, 1)]
 
@@ -545,13 +550,13 @@ def test_moved_rule_stays_where_it_is(caplog, tag, course_run, default_rule_prof
     first = _existing_group(tag, course_run, "s2", "s3", name="G1", profile=default_rule_profile)
     second = _existing_group(tag, course_run, "s1", "s4", name="G2", ordering=1, profile=default_rule_profile)
     before = (
-        _snapshot(tag, course_run), list(CompetencyCriteriaGroup.objects.values()),
-        list(CompetencyCriterion.objects.values()), _history_counts(),
+        _snapshot(tag, course_run), list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()), _history_counts(),
     )
     _import(course_run, _competency(tag, _group(_criterion("s1"), _criterion("s2"), _criterion("s3"), name="G1")))
     assert (
-        _snapshot(tag, course_run), list(CompetencyCriteriaGroup.objects.values()),
-        list(CompetencyCriterion.objects.values()), _history_counts(),
+        _snapshot(tag, course_run), list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()), _history_counts(),
     ) == before
     assert _api_log(caplog) == [
         (logging.INFO,
@@ -586,13 +591,15 @@ def test_present_rule_keeps_its_threshold(caplog, *, tag, course_run, default_ru
     )
     _status(_criterion_of(group, "s1"), user, now)
     before = (
-        list(CompetencyCriterion.objects.values()), list(StudentCompetencyCriterionStatus.objects.values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+        list(StudentCompetencyCriterionStatus.objects.order_by("pk").values()),
         _history_counts(),
     )
     file_payload = {**PROFILE_80, "value": 0.75}
     _import(course_run, _competency(tag, _group(_criterion("s1", payload=file_payload, source="override"))))
     after = (
-        list(CompetencyCriterion.objects.values()), list(StudentCompetencyCriterionStatus.objects.values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+        list(StudentCompetencyCriterionStatus.objects.order_by("pk").values()),
         _history_counts(),
     )
     assert after == before
@@ -621,7 +628,13 @@ def test_matched_groups_keep_their_names_and_operators(caplog, tag, course_run, 
         "groups": [_essays(["s1", "s2"], name="Old name", operator="OR")],
     }
     assert _history_counts()[1] == group_history_before
-    assert _api_log(caplog) == [_kept(old, "Essays"), _summary(course_run, 0, 1)]
+    course_level = CompetencyCriteriaGroup.objects.get(tag=tag, course=course_run)
+    assert _api_log(caplog) == [
+        (logging.INFO,
+         f"Keeping the course-level group {course_level.id} as it is: its operator is OR and the file has AND."),
+        _kept(old, "Essays"),
+        _summary(course_run, 0, 1),
+    ]
 
 
 def test_split_file_group_adds_nothing(caplog, tag, course_run, default_rule_profile):
@@ -629,9 +642,11 @@ def test_split_file_group_adds_nothing(caplog, tag, course_run, default_rule_pro
     first = _existing_group(tag, course_run, "s1", name="G1", profile=default_rule_profile)
     second = _existing_group(tag, course_run, "s2", name="G2", ordering=1, profile=default_rule_profile)
     _tag_blocks(tag, course_run, "s3")
-    before = _snapshot(tag, course_run), list(CompetencyCriterion.objects.values()), _history_counts()
+    before = _snapshot(tag, course_run), list(CompetencyCriterion.objects.order_by("pk").values()), _history_counts()
     _import(course_run, _competency(tag, _group(_criterion("s1"), _criterion("s2"), _criterion("s3"))))
-    assert (_snapshot(tag, course_run), list(CompetencyCriterion.objects.values()), _history_counts()) == before
+    assert (
+        _snapshot(tag, course_run), list(CompetencyCriterion.objects.order_by("pk").values()), _history_counts(),
+    ) == before
     assert not CompetencyCriterion.objects.filter(object_tag__object_id=usage_key(course_run, "s3")).exists()
     assert _api_log(caplog) == [
         (logging.INFO,
@@ -646,16 +661,16 @@ def test_rules_the_file_does_not_describe_are_left_alone(caplog, *, tag, course_
     unrelated = _existing_group(tag, course_run, "s9", name="G9", ordering=5, profile=default_rule_profile)
     _status(_criterion_of(unrelated, "s9"), user, now)
     before = _snapshot_group(unrelated, with_ordering=True)
-    status_before = list(StudentCompetencyCriterionStatus.objects.values())
-    rows_before = list(CompetencyCriterion.objects.values()), _history_counts()
+    status_before = list(StudentCompetencyCriterionStatus.objects.order_by("pk").values())
+    rows_before = list(CompetencyCriterion.objects.order_by("pk").values()), _history_counts()
     _tag_blocks(tag, course_run, "s1")
     history_before = _history_per_row()
     _import(course_run, _competency(tag, _group(_criterion("s1"))))
     assert _snapshot(tag, course_run)["groups"] == [_essays(["s1"]), before]
-    assert list(CompetencyCriterion.objects.filter(group=unrelated).values()) == [
+    assert list(CompetencyCriterion.objects.filter(group=unrelated).order_by("pk").values()) == [
         row for row in rows_before[0] if row["group_id"] == unrelated.id
     ]
-    assert list(StudentCompetencyCriterionStatus.objects.values()) == status_before
+    assert list(StudentCompetencyCriterionStatus.objects.order_by("pk").values()) == status_before
     _assert_history_kept(history_before)
     assert _api_log(caplog) == [_summary(course_run, 1, 1)]
 
@@ -668,16 +683,16 @@ def test_archived_course_level_group_skips_the_competency(
     CompetencyCriteriaGroup.objects.filter(tag=tag).update(archived=True)
     CompetencyCriterion.objects.filter(group__tag=tag).update(archived=True)
     _tag_blocks(other_tag, course_run, "o1")
-    before = list(CompetencyCriteriaGroup.objects.filter(tag=tag).values()), list(
-        CompetencyCriterion.objects.filter(group__tag=tag).values(),
+    before = list(CompetencyCriteriaGroup.objects.filter(tag=tag).order_by("pk").values()), list(
+        CompetencyCriterion.objects.filter(group__tag=tag).order_by("pk").values(),
     )
     history_model = apps.get_model("openedx_learning", "HistoricalCompetencyCriteriaGroup")
     group_history = history_model.objects.filter(tag_id=tag.id)
     history_before = group_history.count()
     _import(course_run, _competency(tag, _group(_criterion("x1"))), _competency(other_tag, _group(_criterion("o1"))))
     assert (
-        list(CompetencyCriteriaGroup.objects.filter(tag=tag).values()),
-        list(CompetencyCriterion.objects.filter(group__tag=tag).values()),
+        list(CompetencyCriteriaGroup.objects.filter(tag=tag).order_by("pk").values()),
+        list(CompetencyCriterion.objects.filter(group__tag=tag).order_by("pk").values()),
     ) == before
     assert not CompetencyCriteriaGroup.objects.filter(tag=tag, archived=False).exists()
     assert group_history.count() == history_before
@@ -692,9 +707,9 @@ def test_archived_counterpart_in_the_matching_group_is_skipped(caplog, tag, cour
     caplog.set_level(logging.INFO)
     group = _existing_group(tag, course_run, "s1", "s2", profile=default_rule_profile)
     CompetencyCriterion.objects.filter(pk=_criterion_of(group, "s2").pk).update(archived=True)
-    rows_before = list(CompetencyCriterion.objects.values()), _history_counts()
+    rows_before = list(CompetencyCriterion.objects.order_by("pk").values()), _history_counts()
     _import(course_run, _competency(tag, _group(_criterion("s1"), _criterion("s2"))))
-    assert (list(CompetencyCriterion.objects.values()), _history_counts()) == rows_before
+    assert (list(CompetencyCriterion.objects.order_by("pk").values()), _history_counts()) == rows_before
     assert _snapshot(tag, course_run)["groups"] == [_essays(["s1"])]
     assert list(
         CompetencyCriterion.objects.filter(object_tag__object_id=usage_key(course_run, "s2")).values_list(
@@ -801,12 +816,18 @@ def test_course_level_rules_each_get_a_group_of_their_own(caplog, tag, course_ru
         ],
     }
     assert _api_log(caplog) == [_summary(course_run, 2, 2)]
-    rows_before = list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())
+    rows_before = (
+        list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+    )
     snapshot_before = _snapshot(tag, course_run)
     history_before = _history_per_row()
     caplog.clear()
     _import(course_run, contents)
-    assert (list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())) == rows_before
+    assert (
+        list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+    ) == rows_before
     assert _snapshot(tag, course_run) == snapshot_before
     _assert_history_kept(history_before)
     assert _api_log(caplog) == [_no_rule(tag, course_run), _summary(course_run, 0, 0)]
@@ -827,12 +848,18 @@ def test_block_in_two_file_groups_blocks_both_on_reimport(caplog, tag, course_ru
     ))
     s2_rule = CompetencyCriterion.objects.get(object_tag__object_id=usage_key(course_run, "s2"))
     assert not delete_or_archive_competency_criterion(s2_rule.id, user).archived
-    rows_before = list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())
+    rows_before = (
+        list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+    )
     history_before = _history_per_row()
     caplog.clear()
     caplog.set_level(logging.INFO)
     _import(course_run, contents)
-    assert (list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())) == rows_before
+    assert (
+        list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+    ) == rows_before
     assert _snapshot(tag, course_run)["groups"] == [_essays(["s1"], name="Essays"), _essays(
         ["s1", "s3"], name="B", ordering=1,
     )]
@@ -851,12 +878,18 @@ def test_course_level_rule_is_not_duplicated_on_reimport(caplog, tag, course_run
     _tag_blocks(tag, course_run, "s0")
     contents = _competency(tag, criteria=[_criterion("s0")])
     _import(course_run, contents)
-    rows_before = list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())
+    rows_before = (
+        list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+    )
     history_before = _history_per_row()
     caplog.clear()
     caplog.set_level(logging.INFO)
     _import(course_run, contents)
-    assert (list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())) == rows_before
+    assert (
+        list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+    ) == rows_before
     assert CompetencyCriterion.objects.filter(object_tag__object_id=usage_key(course_run, "s0")).count() == 1
     _assert_history_kept(history_before)
     assert _api_log(caplog) == [_no_rule(tag, course_run), _summary(course_run, 0, 0)]
@@ -874,10 +907,10 @@ def test_nested_file_group_skips_its_competency(caplog, tag, other_tag, course_r
     assert [(r.levelno, r.getMessage()) for r in caplog.records if r.name == PARSER_LOG] == [(
         logging.INFO, (
             "Skipping a competency in the competency criteria file due to a failed parse: "
-            "group 'Essays' has child groups, which authoring can't create"
+            "group 'Essays' has child groups, which authoring can't create (competency 'writing-poetry')"
         ),
     )]
-    assert _api_log(caplog) == [_summary(course_run, 1, 1)]
+    assert _api_log(caplog) == [_summary(course_run, 1, 1, skipped=1)]
 
 
 def test_rule_in_an_admin_nested_group_counts_as_present(caplog, tag, course_run, default_rule_profile):
@@ -890,15 +923,15 @@ def test_rule_in_an_admin_nested_group_counts_as_present(caplog, tag, course_run
     CompetencyCriterion.objects.create(group=inner, object_tag=object_tag, rule_profile=default_rule_profile)
     _tag_blocks(tag, course_run, "s3")
     history_before = _history_per_row()
-    groups_before = list(CompetencyCriteriaGroup.objects.values())
-    rules_before = list(CompetencyCriterion.objects.values())
+    groups_before = list(CompetencyCriteriaGroup.objects.order_by("pk").values())
+    rules_before = list(CompetencyCriterion.objects.order_by("pk").values())
     _import(course_run, _competency(tag, _group(_criterion("s1"), _criterion("s2"), _criterion("s3"), name="G1")))
     assert _snapshot(tag, course_run)["groups"] == [
         _essays(["s1", "s3"], name="G1", groups=[_essays(["s2"], name="Inner", operator="OR")]),
     ]
     assert CompetencyCriterion.objects.filter(object_tag__object_id=usage_key(course_run, "s2")).count() == 1
-    assert list(CompetencyCriteriaGroup.objects.values()) == groups_before
-    assert [row for row in CompetencyCriterion.objects.values() if row in rules_before] == rules_before
+    assert list(CompetencyCriteriaGroup.objects.order_by("pk").values()) == groups_before
+    assert [row for row in CompetencyCriterion.objects.order_by("pk").values() if row in rules_before] == rules_before
     _assert_history_kept(history_before)
     assert _api_log(caplog) == [_summary(course_run, 0, 1)]
 
@@ -913,16 +946,18 @@ def test_file_group_matches_a_group_on_its_own_rules_only(caplog, tag, course_ru
     CompetencyCriterion.objects.create(group=inner, object_tag=object_tag, rule_profile=default_rule_profile)
     _tag_blocks(tag, course_run, "s3")
     history_before = _history_per_row()
-    groups_before = list(CompetencyCriteriaGroup.objects.values())
-    rules_before = list(CompetencyCriterion.objects.values())
+    groups_before = list(CompetencyCriteriaGroup.objects.order_by("pk").values())
+    rules_before = list(CompetencyCriterion.objects.order_by("pk").values())
     _import(course_run, _competency(tag, _group(_criterion("s2"), _criterion("s3"), name="X", ordering=1)))
     assert _snapshot(tag, course_run)["groups"] == [
         _essays(["s1"], name="G1", groups=[_essays(["s2"], name="Inner", operator="OR")]),
         _essays(["s3"], name="X", ordering=1),
     ]
     assert CompetencyCriterion.objects.filter(object_tag__object_id=usage_key(course_run, "s2")).count() == 1
-    assert [row for row in CompetencyCriteriaGroup.objects.values() if row in groups_before] == groups_before
-    assert [row for row in CompetencyCriterion.objects.values() if row in rules_before] == rules_before
+    assert [
+        row for row in CompetencyCriteriaGroup.objects.order_by("pk").values() if row in groups_before
+    ] == groups_before
+    assert [row for row in CompetencyCriterion.objects.order_by("pk").values() if row in rules_before] == rules_before
     _assert_history_kept(history_before)
     assert _api_log(caplog) == [_summary(course_run, 1, 1)]
 
@@ -939,13 +974,19 @@ def test_block_in_the_course_level_criteria_and_in_a_file_group_gets_two_rules(c
     }
     assert CompetencyCriterion.objects.filter(object_tag__object_id=usage_key(course_run, "s0")).count() == 2
     assert _api_log(caplog) == [_summary(course_run, 2, 2)]
-    rows_before = list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())
+    rows_before = (
+        list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+    )
     group_ids = sorted(
         CompetencyCriteriaGroup.objects.filter(tag=tag, parent__parent__isnull=False).values_list("id", flat=True),
     )
     caplog.clear()
     _import(course_run, contents)
-    assert (list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())) == rows_before
+    assert (
+        list(CompetencyCriteriaGroup.objects.order_by("pk").values()),
+        list(CompetencyCriterion.objects.order_by("pk").values()),
+    ) == rows_before
     assert _api_log(caplog) == [
         (logging.INFO, (
             f"Skipping the file group 'Essays': its blocks have rules in 2 groups of the run "
@@ -1061,15 +1102,15 @@ def test_import_never_touches_learner_status(tag, course_run, default_rule_profi
     )
     _tag_blocks(tag, course_run, "s2")
     before = (
-        list(StudentCompetencyCriterionStatus.objects.values()),
-        list(StudentCompetencyCriteriaGroupStatus.objects.values()),
+        list(StudentCompetencyCriterionStatus.objects.order_by("pk").values()),
+        list(StudentCompetencyCriteriaGroupStatus.objects.order_by("pk").values()),
     )
     _import(course_run, _competency(
         tag, _group(_criterion("s1"), _criterion("s2")), _group(_criterion("s1"), name="B"),
     ))
     assert (
-        list(StudentCompetencyCriterionStatus.objects.values()),
-        list(StudentCompetencyCriteriaGroupStatus.objects.values()),
+        list(StudentCompetencyCriterionStatus.objects.order_by("pk").values()),
+        list(StudentCompetencyCriteriaGroupStatus.objects.order_by("pk").values()),
     ) == before
     new_rule = _criterion_of(group, "s2")
     assert not StudentCompetencyCriterionStatus.objects.filter(criterion=new_rule).exists()
@@ -1172,3 +1213,95 @@ def test_imported_rules_can_be_edited_like_authored_ones(tag, course_run, user):
     assert (result.id, result.archived) == (imported.id, False)
     assert not CompetencyCriterion.objects.filter(pk=imported.id).exists()
     assert _snapshot(tag, course_run)["groups"] == [_essays(["s2"])]
+
+
+def test_import_reads_its_state_under_the_locks(
+    caplog, run_when_tag_lock_is_taken, tag, course_run, default_rule_profile,
+):
+    """A rule created while the import waits for the Tag lock is present when the import reads."""
+    caplog.set_level(logging.INFO)
+    run_when_tag_lock_is_taken(lambda: make_leaf_criterion(tag, course_run, default_rule_profile, "s1"))
+    _import(course_run, _competency(tag, _group(_criterion("s1"), name="Essays", operator="OR"), course_operator=None))
+    assert [rule.object_tag.object_id for rule in CompetencyCriterion.objects.order_by("pk")] == [
+        usage_key(course_run, "s1"),
+    ]
+    group = CompetencyCriteriaGroup.objects.get(tag=tag, parent__course=course_run)
+    assert not CompetencyCriteriaGroup.objects.filter(tag=tag, name="Essays").exists()
+    assert _api_log(caplog) == [
+        _kept(group, "Essays", file_operator="OR"), _no_rule(tag, course_run), _summary(course_run, 0, 0),
+    ]
+
+
+def test_tag_lookup_ignores_ascii_case(caplog, tag, course_run):
+    caplog.set_level(logging.INFO)
+    _tag_blocks(tag, course_run, "s1")
+    _import(course_run, {**_competency(tag, _group(_criterion("s1"))), "tag_external_id": "WRITING-POETRY"})
+    assert _snapshot(tag, course_run)["groups"] == [_essays(["s1"])]
+    assert _api_log(caplog) == [_summary(course_run, 1, 1)]
+
+
+def test_new_group_with_a_null_operator_is_created_with_or(caplog, tag, course_run):
+    caplog.set_level(logging.INFO)
+    _tag_blocks(tag, course_run, "s1")
+    _import(course_run, _competency(tag, _group(_criterion("s1"), operator=None)))
+    assert list(CompetencyCriteriaGroup.objects.filter(name="Essays").values_list("logic_operator", flat=True)) == [
+        "OR",
+    ]
+    assert _api_log(caplog) == [_summary(course_run, 1, 1)]
+
+
+def test_differing_course_level_and_root_operators_are_logged_and_kept(
+    caplog, tag, course_run, default_rule_profile,
+):
+    caplog.set_level(logging.INFO)
+    _existing_group(tag, course_run, "s1", profile=default_rule_profile)
+    course_level = CompetencyCriteriaGroup.objects.get(tag=tag, course=course_run)
+    root = CompetencyCriteriaGroup.objects.get(tag=tag, parent=None)
+    CompetencyCriteriaGroup.objects.filter(pk=course_level.pk).update(logic_operator="OR")
+    CompetencyCriteriaGroup.objects.filter(pk=root.pk).update(logic_operator="AND")
+    _tag_blocks(tag, course_run, "s2")
+    groups_before = list(CompetencyCriteriaGroup.objects.order_by("pk").values())
+    history_before = _history_per_row()
+    _import(course_run, _competency(
+        tag, _group(_criterion("s1"), _criterion("s2")), root_operator="OR", course_operator="AND",
+    ))
+    assert list(CompetencyCriteriaGroup.objects.order_by("pk").values()) == groups_before
+    _assert_history_kept(history_before)
+    assert _snapshot(tag, course_run)["groups"] == [_essays(["s1", "s2"])]
+    assert _api_log(caplog) == [
+        (logging.INFO, f"Keeping the root group {root.id} as it is: its operator is AND and the file has OR."),
+        (logging.INFO,
+         f"Keeping the course-level group {course_level.id} as it is: its operator is OR and the file has AND."),
+        _summary(course_run, 0, 1),
+    ]
+
+
+def test_reimporting_a_null_group_operator_logs_no_difference(caplog, tag, course_run):
+    caplog.set_level(logging.INFO)
+    _tag_blocks(tag, course_run, "s1")
+    contents = _competency(tag, _group(_criterion("s1"), operator=None), course_operator=None)
+    _import(course_run, contents)
+    snapshot = _snapshot(tag, course_run)
+    assert snapshot["groups"] == [_essays(["s1"], operator="OR")]
+    groups_before = list(CompetencyCriteriaGroup.objects.order_by("pk").values())
+    history_before = _history_per_row()
+    caplog.clear()
+    _import(course_run, contents)
+    assert _snapshot(tag, course_run) == snapshot
+    assert list(CompetencyCriteriaGroup.objects.order_by("pk").values()) == groups_before
+    _assert_history_kept(history_before)
+    assert _api_log(caplog) == [_no_rule(tag, course_run), _summary(course_run, 0, 0)]
+
+
+def test_new_root_and_course_level_group_keep_a_null_file_operator(caplog, tag, course_run):
+    caplog.set_level(logging.INFO)
+    _tag_blocks(tag, course_run, "s1")
+    _import(course_run, _competency(tag, _group(_criterion("s1")), root_operator=None, course_operator=None))
+    root = CompetencyCriteriaGroup.objects.get(tag=tag, parent=None)
+    course_level = CompetencyCriteriaGroup.objects.get(tag=tag, course=course_run)
+    assert (root.logic_operator, course_level.logic_operator) == (None, None)
+    assert _snapshot(tag, course_run) == {
+        "name": f"{tag.value} — {course_run.title}", "logic_operator": None, "criteria": [],
+        "groups": [_essays(["s1"])],
+    }
+    assert _api_log(caplog) == [_summary(course_run, 1, 1)]

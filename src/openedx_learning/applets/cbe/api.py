@@ -1476,11 +1476,16 @@ def _candidate_groups(file_group: FileGroup, context: _ImportContext) -> list[Co
 
 
 def _log_group_difference(existing: CompetencyCriteriaGroup, file_group: FileGroup) -> None:
-    """Log, at info level, how the matched ``existing`` group's name or operator differs from the file's."""
-    if (existing.name, existing.logic_operator) != (file_group.name, file_group.logic_operator):
+    """
+    Log, at info level, how the matched ``existing`` group's name or operator differs from the file's.
+
+    A null operator in the file counts as OR, which is what the import stores for a new group.
+    """
+    file_operator = file_group.logic_operator or LogicOperator.OR
+    if (existing.name, existing.logic_operator) != (file_group.name, file_operator):
         log.info(
             "Keeping group %s as it is: it is %r (%s) and the file has %r (%s).",
-            existing.id, existing.name, existing.logic_operator, file_group.name, file_group.logic_operator,
+            existing.id, existing.name, existing.logic_operator, file_group.name, file_operator,
         )
 
 
@@ -1563,11 +1568,30 @@ def _write_groups(
         if group is None:
             group = CompetencyCriteriaGroup.objects.create(
                 tag=tag, course=None, parent=parent, name=plan.file_group.name,
-                ordering=plan.file_group.ordering, logic_operator=plan.file_group.logic_operator,
+                ordering=plan.file_group.ordering,
+                logic_operator=plan.file_group.logic_operator or LogicOperator.OR,
             )
             groups += 1
         rules += _create_rules(group, run, plan.rules)
     return groups, rules
+
+
+def _log_operator_difference(label: str, existing: CompetencyCriteriaGroup, file_operator: str | None) -> None:
+    """Log, at info level, that the operator of the existing ``label`` group differs from the file's."""
+    if existing.logic_operator != file_operator:
+        log.info(
+            "Keeping the %s %s as it is: its operator is %s and the file has %s.",
+            label, existing.id, existing.logic_operator, file_operator,
+        )
+
+
+def _log_course_and_root_differences(tag: Tag, state: _RunCompetencyState, competency: FileCompetency) -> None:
+    """Log how the operators of ``tag``'s existing root group and course-level group differ from the file's."""
+    root = CompetencyCriteriaGroup.objects.filter(tag=tag, parent=None).first()
+    if root is not None:
+        _log_operator_difference("root group", root, competency.root_logic_operator)
+    if state.course_group is not None:
+        _log_operator_difference("course-level group", state.course_group, competency.course_group.logic_operator)
 
 
 def _import_competency(tag: Tag, run: CourseRun, competency: FileCompetency) -> tuple[int, int] | None:
@@ -1575,7 +1599,8 @@ def _import_competency(tag: Tag, run: CourseRun, competency: FileCompetency) -> 
     Create the groups and rules ``competency`` states that ``run`` doesn't already hold, and return how many of each.
 
     Return None, creating nothing, when the competency's course-level group is archived, or when a taxonomy
-    relative of ``tag`` already has a live rule in ``run``.
+    relative of ``tag`` already has a live rule in ``run``. Otherwise log each way the operator of the existing
+    root group or course-level group differs from the file's, and change neither.
     Must run inside the transaction holding the tag and course-run locks.
     """
     state = _load_run_competency_state(tag, run)
@@ -1586,6 +1611,7 @@ def _import_competency(tag: Tag, run: CourseRun, competency: FileCompetency) -> 
     if relative_ids and get_courses_with_live_criteria(relative_ids, course=run):
         log.info("Skipping competency %s: a taxonomy relative already has a live rule in %s.", tag.id, run.course_key)
         return None
+    _log_course_and_root_differences(tag, state, competency)
     assert tag.taxonomy_id is not None  # narrowing for mypy; callers resolve competency tags only
     tagged_object_ids = ObjectTag.objects.unarchived().filter(
         tag=tag, object_id__in=_file_object_ids(competency.course_group),
@@ -1656,11 +1682,14 @@ def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes
     one. A group nested inside one of the course-level group's groups is a shape authoring can't make, so
     its competency is skipped.
     Existing groups and rules are never changed or removed, except that an archived root group is reactivated.
+    A new group below the course level takes the file group's operator, or OR when that is null, as authoring does.
+    The import logs where an existing group's, course-level group's, or root group's operator differs from the file's.
     A competency whose course-level group is archived is skipped, as is a rule whose archived counterpart sits in
     the matching group. The blocks must already carry the competency's tag, as a tags import leaves them. This
     function never changes learner status, Tags, or ObjectTags. A competency the destination can't take, a group
     or rule that can't be imported, and a competency whose taxonomy relative already has a live rule in the run
-    are skipped and logged at info level, and the import logs one info summary line.
+    are skipped and logged at info level, and the import logs one info summary line. Its count of skipped
+    competencies includes those the file parser skipped.
 
     Each competency is imported in its own transaction. An unreadable file, a file of a newer version, or an
     unknown course run logs one warning and imports nothing. Every other error propagates, and rolls back only
@@ -1670,7 +1699,7 @@ def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes
     :param contents: the bytes of the criteria file.
     """
     try:
-        competencies = parse_criteria_file(contents, course_key)
+        competencies, parse_skipped = parse_criteria_file(contents, course_key)
     except CriteriaFileError as exc:
         log.warning("Not importing competency criteria into %s: %s", course_key, exc)
         return
@@ -1679,13 +1708,18 @@ def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes
     except CourseRun.DoesNotExist:
         log.warning("Not importing competency criteria: no course run %s.", course_key)
         return
-    resolved, skipped = _resolve_competencies(competencies)
+    resolved, resolve_skipped = _resolve_competencies(competencies)
+    skipped = parse_skipped + resolve_skipped
     groups = rules = 0
     for tag, competency in resolved:
         with transaction.atomic():
             # The tag lock, then the course-run lock, in the order associate_competency_criterion() takes
-            # them. Both serialize the dominance and duplicate checks, which are check-then-act steps that
-            # no database constraint covers.
+            # them. The Tag lock serializes the duplicate checks and the course-run lock serializes the dominance
+            # check. Both are check-then-act steps that no database constraint covers: CompetencyCriterion has no
+            # unique constraint on (object_tag, group), and the dominance check spans several tags. The Tag lock
+            # also keeps this import's inserts out of the emptiness-check window of
+            # delete_or_archive_competency_criterion(), which relies on every creator holding it. The
+            # CompetencyCourseRun row is created first, since a locking read of a missing row locks nothing.
             Tag.objects.select_for_update().get(pk=tag.pk)
             CompetencyCourseRun.objects.get_or_create(course_run=run)
             CompetencyCourseRun.objects.select_for_update().get(pk=run.pk)

@@ -39,7 +39,8 @@ Decision
    goes to the one group of the run, directly under the course-level group, that already holds a rule for a block it
    names, or to a new group when none does. When two or more groups match, the file group is skipped and logged,
    because adding to either one could change what the other asks of the learner. A rule deleted from the run counts
-   as missing, unless its file group is skipped that way. A re-import of the same file changes nothing.
+   as missing once its block carries the competency's tag again, unless its file group is skipped that way. A
+   re-import of the same file changes nothing.
 
 3. **The threshold follows the file's values, not its ``source``.** A rule uses the profile that applies to the
    competency's taxonomy on the destination when the file's rule type and payload equal the profile's. Otherwise it
@@ -84,8 +85,9 @@ Consequences
 - The import is safe to run again. A repeated import, or one into a run that was edited meanwhile, adds only what
   is missing.
 - A rule with a different threshold is not corrected, and the import logs the difference. An archived rule keeps
-  blocking its group. A rule deleted from the destination is added again by a re-import, unless its file group
-  matches two or more groups of the run and is skipped.
+  blocking its group. A rule deleted from the destination is added again by a re-import only once its block carries
+  the competency's tag again, which deleting the rule can remove, and not if its file group matches two or more
+  groups of the run and is skipped.
 - A file with a nested group loses its whole competency, and the log says why.
 - A file group whose blocks are spread over several groups of the run adds nothing.
 - A run that gets criteria twice from different files may hold two rules for one block in different groups, as
