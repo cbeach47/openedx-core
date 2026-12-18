@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, cast
@@ -26,7 +26,15 @@ from openedx_tagging.api import create_taxonomy, get_ancestor_tags, get_descenda
 from openedx_tagging.models import ObjectTag, Tag, Taxonomy
 from openedx_tagging.rules import ObjectTagPermissionItem, UserType
 
-from .criteria_file import COMPETENCY_CRITERIA_FILE_NAME, render_criteria_file
+from .criteria_file import (
+    COMPETENCY_CRITERIA_FILE_NAME,
+    CriteriaFileError,
+    FileCompetency,
+    FileCriterion,
+    FileGroup,
+    parse_criteria_file,
+    render_criteria_file,
+)
 from .data import CriterionDeletionResult, EffectiveRule, GradedObjectScore, GroupDeletionResult
 from .models import (
     CompetencyCourseRun,
@@ -40,7 +48,7 @@ from .models import (
     StudentCompetencyCriterionStatus,
 )
 from .rollup import roll_up_competency_statuses
-from .rule_payloads import evaluate_rule
+from .rule_payloads import evaluate_rule, validate_rule_payload
 from .statuses import raise_status
 
 __all__ = [
@@ -65,6 +73,7 @@ __all__ = [
     "get_competency_rule_profiles",
     "get_courses_with_live_criteria",
     "get_effective_competency_rule",
+    "import_competency_criteria_for_course",
     "is_competency_taxonomy",
     "record_graded_object_statuses",
     "resolve_competency_tag",
@@ -439,22 +448,23 @@ def get_competency_criteria_tree(tag: Tag, course_keys: list[CourseKey] | None =
     )
 
 
-def _create_leaf_group(
+def _get_or_create_course_level_group(
     tag: Tag,
     course_run: CourseRun,
-    logic_operator: str | None = None,
+    *,
+    root_logic_operator: str | None = None,
+    course_logic_operator: str | None = None,
 ) -> CompetencyCriteriaGroup:
     """
-    Return a fresh leaf CompetencyCriteriaGroup under ``tag``'s root/course-level groups.
+    Return the course-level CompetencyCriteriaGroup for ``tag`` and ``course_run``, creating it and the root if needed.
 
-    Gets or creates the root and course-level groups, then always creates a new leaf: a
-    tag/course pair can hold more than one leaf, one per criterion. The root and course-level
-    group names are truncated to fit the name column; they are never shown in the UI.
+    The root and course-level group names are truncated to fit the name column; they are never shown in the UI.
+    The two operators apply only to a row this call creates; an existing row keeps its own.
 
     The root and course-level lookups need no lock of their own: the unique constraints hold one
     root per tag and one course-level group per tag and course, and ``get_or_create()`` recovers
     from a concurrent insert. The caller's tag lock is for ``_reject_duplicate_criterion()``. The delete path
-    relies on the same lock to keep this function's inserts out of its emptiness-check window.
+    relies on the same lock to keep the caller's inserts out of its emptiness-check window.
 
     An archived root is reactivated in place. Raises ValidationError (keyed "object_id") if the
     course-level group is archived.
@@ -471,7 +481,10 @@ def _create_leaf_group(
     root, _created = CompetencyCriteriaGroup.objects.get_or_create(
         tag=tag,
         parent=None,
-        defaults={"name": f"{tag.value} (root)"[:name_max_length]},
+        defaults={
+            "name": f"{tag.value} (root)"[:name_max_length],
+            "logic_operator": root_logic_operator,
+        },
     )
     if root.archived:
         # save(), not update(), so simple_history records the reactivation.
@@ -481,13 +494,34 @@ def _create_leaf_group(
         tag=tag,
         course=course_run,
         parent=root,
-        defaults={"name": f"{tag.value} — {course_run.title}"[:name_max_length]},
+        defaults={
+            "name": f"{tag.value} — {course_run.title}"[:name_max_length],
+            "logic_operator": course_logic_operator,
+        },
     )
     if course_level_group.archived:
         raise ValidationError({"object_id": _(
             "The course-level CompetencyCriteriaGroup for this competency and course is archived "
             "and no longer accepts new associations: group {group_id}."
         ).format(group_id=course_level_group.id)})
+    return course_level_group
+
+
+def _create_leaf_group(
+    tag: Tag,
+    course_run: CourseRun,
+    logic_operator: str | None = None,
+) -> CompetencyCriteriaGroup:
+    """
+    Return a fresh leaf CompetencyCriteriaGroup under ``tag``'s root/course-level groups.
+
+    Gets or creates the root and course-level groups with :func:`_get_or_create_course_level_group`, then
+    always creates a new leaf: a tag/course pair can hold more than one leaf, one per criterion.
+
+    The locking requirements and the ValidationError for an archived course-level group are those of
+    :func:`_get_or_create_course_level_group`.
+    """
+    course_level_group = _get_or_create_course_level_group(tag, course_run)
     return CompetencyCriteriaGroup.objects.create(
         tag=tag,
         course=None,
@@ -1258,6 +1292,453 @@ def export_competency_criteria_for_course(course_key: CourseKey, object_ids: Ite
         })
     competencies.sort(key=lambda c: (c["taxonomy_export_id"], c["tag_external_id"], c["tag_value"]))
     return render_criteria_file(competencies) if competencies else None
+
+
+@dataclass(frozen=True, kw_only=True, slots=True)
+class _RulePlan:
+    """One rule to create: its block and the threshold it gets, either a profile or an override."""
+
+    object_id: str
+    rule_profile_id: int | None
+    rule_type_override: str | None
+    rule_payload_override: dict | None
+
+
+@dataclass(kw_only=True)
+class _GroupPlan:
+    """One bottom-tier group of the import plan: an existing one to add rules to, or a new one to create."""
+
+    file_group: FileGroup
+    existing: CompetencyCriteriaGroup | None
+    rules: list[_RulePlan]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _RunCompetencyState:
+    """What a course run already holds for one competency, read once before planning its import."""
+
+    course_group: CompetencyCriteriaGroup | None
+    live_leaves: list[CompetencyCriteriaGroup]
+    live_object_ids: dict[int, frozenset[str]]
+    live_rules_by_object_id: dict[str, list[CompetencyCriterion]]
+    archived_rules: frozenset[tuple[int, str]]
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ImportContext:
+    """What planning one competency's import reads from the destination."""
+
+    tag: Tag
+    run: CourseRun
+    profile: CompetencyRuleProfile | None
+    tagged_object_ids: frozenset[str]
+    state: _RunCompetencyState
+    # The (group id, object id) of each rule already planned for an existing group, so two file groups that
+    # match one existing group don't both add the same rule. Planning mutates it on purpose.
+    planned: set[tuple[int, str]] = field(default_factory=set)
+
+
+def _index_criteria(
+    group_ids: list[int],
+) -> tuple[dict[str, list[CompetencyCriterion]], dict[int, set[str]], frozenset[tuple[int, str]]]:
+    """Return the live rules by object id, the live object ids by group id, and the archived (group, object) pairs."""
+    live_by_object_id: dict[str, list[CompetencyCriterion]] = {}
+    live_object_ids: dict[int, set[str]] = {}
+    archived_rules: set[tuple[int, str]] = set()
+    criteria = CompetencyCriterion.objects.filter(group_id__in=group_ids).select_related("object_tag", "rule_profile")
+    for criterion in criteria:
+        object_id = criterion.object_tag.object_id
+        if criterion.archived:
+            archived_rules.add((criterion.group_id, object_id))
+        else:
+            live_by_object_id.setdefault(object_id, []).append(criterion)
+            live_object_ids.setdefault(criterion.group_id, set()).add(object_id)
+    return live_by_object_id, live_object_ids, frozenset(archived_rules)
+
+
+def _load_run_competency_state(tag: Tag, run: CourseRun) -> _RunCompetencyState:
+    """
+    Return what ``run`` already holds for ``tag``: its course-level group, live groups, and live and archived rules.
+
+    The course-level group is returned archived or not, since ``_load_course_tree()`` lists it either way.
+    Everything else describes only the active groups. A rule is live when its own ``archived`` is False; the
+    archived flag of its ObjectTag is not read.
+    """
+    course_groups, _roots, active_groups = _load_course_tree(run)
+    course_group = next((group for group in course_groups if group.tag_id == tag.id), None)
+    groups = [group for group in active_groups if group.tag_id == tag.id and group.parent_id is not None]
+    live_by_object_id, live_object_ids, archived_rules = _index_criteria([group.id for group in groups])
+    leaves = [group for group in groups if course_group is not None and group.parent_id == course_group.id]
+    return _RunCompetencyState(
+        course_group=course_group,
+        live_leaves=leaves,
+        live_object_ids={group_id: frozenset(object_ids) for group_id, object_ids in live_object_ids.items()},
+        live_rules_by_object_id=live_by_object_id,
+        archived_rules=archived_rules,
+    )
+
+
+def _file_object_ids(group: FileGroup) -> set[str]:
+    """Return the object id of every criterion in ``group`` and the groups directly under it."""
+    object_ids = {criterion.object_id for criterion in group.criteria}
+    for child in group.groups:
+        object_ids |= {criterion.object_id for criterion in child.criteria}
+    return object_ids
+
+
+def _note_present_rule(criterion: FileCriterion, where: str, context: _ImportContext) -> bool:
+    """
+    Return whether the run already has a live rule on ``criterion``'s block, logging if its threshold differs.
+
+    The existing rule is never changed.
+    """
+    present = context.state.live_rules_by_object_id.get(criterion.object_id)
+    if not present:
+        return False
+    file_rule = (criterion.rule_type, criterion.rule_payload)
+    existing_rules = [get_effective_competency_rule(rule) for rule in present]
+    if file_rule not in [(rule.rule_type, rule.rule_payload) for rule in existing_rules]:
+        log.info(
+            "Keeping the existing rule on %s instead of adding the file's for %s: the file has %s %s, the run has %s.",
+            criterion.object_id, where, criterion.rule_type, criterion.rule_payload,
+            "; ".join(f"{rule.rule_type} {rule.rule_payload}" for rule in existing_rules),
+        )
+    return True
+
+
+def _blocked_in_target(
+    criterion: FileCriterion, target: CompetencyCriteriaGroup | None, where: str, context: _ImportContext,
+) -> bool:
+    """Return whether ``target`` already has, or is already planned to get, a rule for the block (logged)."""
+    if target is None:
+        return False
+    if (target.id, criterion.object_id) in context.state.archived_rules:
+        log.info("Skipping the rule on %s in %s: the group has an archived rule for it.", criterion.object_id, where)
+        return True
+    if (target.id, criterion.object_id) in context.planned:
+        log.info("Skipping the rule on %s in %s: another file group already adds it.", criterion.object_id, where)
+        return True
+    return False
+
+
+def _rule_plan(criterion: FileCriterion, where: str, context: _ImportContext) -> _RulePlan | None:
+    """Return the profile or override rule to create for ``criterion``, or None (logged) if its override is rejected."""
+    profile = context.profile
+    file_rule = (criterion.rule_type, criterion.rule_payload)
+    if profile is not None and file_rule == (profile.rule_type, profile.rule_payload):
+        return _RulePlan(
+            object_id=criterion.object_id, rule_profile_id=profile.id,
+            rule_type_override=None, rule_payload_override=None,
+        )
+    try:
+        validate_rule_payload(criterion.rule_type, criterion.rule_payload)
+    except ValidationError as exc:
+        log.info(
+            "Skipping the rule on %s in %s: its override is not accepted here: %s", criterion.object_id, where, exc,
+        )
+        return None
+    return _RulePlan(
+        object_id=criterion.object_id, rule_profile_id=None,
+        rule_type_override=criterion.rule_type, rule_payload_override=criterion.rule_payload,
+    )
+
+
+def _plan_rule(
+    criterion: FileCriterion, target: CompetencyCriteriaGroup | None, context: _ImportContext,
+) -> _RulePlan | None:
+    """
+    Return the rule to create for ``criterion`` in ``target``, or None (logged where it is a skip).
+
+    ``target`` is the destination group, or None when the group doesn't exist yet. A block that already has a live
+    rule anywhere in the run gets none, and neither does one whose archived rule sits in ``target``.
+    """
+    where = f"a new group under tag {context.tag.id}" if target is None else f"group {target.id}"
+    if _note_present_rule(criterion, where, context):
+        return None
+    if criterion.object_id not in context.tagged_object_ids:
+        log.info(
+            "Skipping the rule on %s in %s: the block is not tagged with the competency.", criterion.object_id, where,
+        )
+        return None
+    if _blocked_in_target(criterion, target, where, context):
+        return None
+    plan = _rule_plan(criterion, where, context)
+    if plan is not None and target is not None:
+        context.planned.add((target.id, criterion.object_id))
+    return plan
+
+
+def _candidate_groups(file_group: FileGroup, context: _ImportContext) -> list[CompetencyCriteriaGroup]:
+    """Return the live bottom-tier groups of the run that hold a rule for any block ``file_group`` lists."""
+    file_object_ids = {criterion.object_id for criterion in file_group.criteria}
+    state = context.state
+    return [group for group in state.live_leaves if state.live_object_ids.get(group.id, frozenset()) & file_object_ids]
+
+
+def _log_group_difference(existing: CompetencyCriteriaGroup, file_group: FileGroup) -> None:
+    """
+    Log, at info level, how the matched ``existing`` group's name or operator differs from the file's.
+
+    A null operator in the file counts as OR, which is what the import stores for a new group.
+    """
+    file_operator = file_group.logic_operator or LogicOperator.OR
+    if (existing.name, existing.logic_operator) != (file_group.name, file_operator):
+        log.info(
+            "Keeping group %s as it is: it is %r (%s) and the file has %r (%s).",
+            existing.id, existing.name, existing.logic_operator, file_group.name, file_operator,
+        )
+
+
+def _plan_group(
+    file_group: FileGroup, existing: CompetencyCriteriaGroup | None, context: _ImportContext,
+) -> _GroupPlan | None:
+    """
+    Return the plan for ``file_group`` in ``existing``, or in a new group if ``existing`` is None.
+
+    Return None if nothing is to be added.
+    """
+    planned = (_plan_rule(criterion, existing, context) for criterion in file_group.criteria)
+    rules = [rule for rule in planned if rule is not None]
+    if not rules:
+        return None
+    return _GroupPlan(file_group=file_group, existing=existing, rules=rules)
+
+
+def _plan_file_group(file_group: FileGroup, context: _ImportContext) -> _GroupPlan | None:
+    """
+    Return the plan for ``file_group``, or None if it adds nothing or matches two or more groups of the run (logged).
+
+    It maps to the one bottom-tier group of the run that holds a rule for a block it names, or to a new group when
+    there is none.
+    """
+    candidates = _candidate_groups(file_group, context)
+    if len(candidates) > 1:
+        group_ids = ", ".join(str(group_id) for group_id in sorted(group.id for group in candidates))
+        log.info(
+            "Skipping the file group %r: its blocks have rules in %d groups of the run (%s).",
+            file_group.name, len(candidates), group_ids,
+        )
+        return None
+    existing = candidates[0] if candidates else None
+    if existing is not None:
+        _log_group_difference(existing, file_group)
+    return _plan_group(file_group, existing, context)
+
+
+def _plan_groups(course_group: FileGroup, context: _ImportContext) -> list[_GroupPlan]:
+    """
+    Return the plans for the bottom-tier groups ``course_group`` adds to, leaving out any that add nothing.
+
+    Each rule the file puts on the course-level group itself gets a new group of its own, the way authoring adds a
+    criterion without a group. That group has the default name and ordering and the OR operator.
+    """
+    own_groups = (
+        FileGroup(name="", ordering=0, logic_operator="OR", criteria=(criterion,), groups=())
+        for criterion in course_group.criteria
+    )
+    plans = [_plan_group(own_group, None, context) for own_group in own_groups]
+    plans.extend(_plan_file_group(file_group, context) for file_group in course_group.groups)
+    return [plan for plan in plans if plan is not None]
+
+
+def _create_rules(
+    group: CompetencyCriteriaGroup, run: CourseRun, rules: list[_RulePlan],
+) -> int:
+    """Create ``rules`` on ``group``, and return how many."""
+    for rule in rules:
+        create_competency_criterion(
+            group, rule.object_id, run,
+            rule_profile_id=rule.rule_profile_id,
+            rule_type_override=rule.rule_type_override,
+            rule_payload_override=rule.rule_payload_override,
+        )
+    return len(rules)
+
+
+def _write_groups(
+    tag: Tag,
+    run: CourseRun,
+    parent: CompetencyCriteriaGroup,
+    plans: list[_GroupPlan],
+) -> tuple[int, int]:
+    """Create the groups and rules of ``plans`` under ``parent``; return how many of each."""
+    groups = rules = 0
+    for plan in plans:
+        group = plan.existing
+        if group is None:
+            group = CompetencyCriteriaGroup.objects.create(
+                tag=tag, course=None, parent=parent, name=plan.file_group.name,
+                ordering=plan.file_group.ordering,
+                logic_operator=plan.file_group.logic_operator or LogicOperator.OR,
+            )
+            groups += 1
+        rules += _create_rules(group, run, plan.rules)
+    return groups, rules
+
+
+def _log_operator_difference(label: str, existing: CompetencyCriteriaGroup, file_operator: str | None) -> None:
+    """
+    Log, at info level, that the operator of the existing ``label`` group differs from the file's.
+
+    A null operator on either side counts as OR, as grading treats it. The message shows the raw values.
+    """
+    if (existing.logic_operator or LogicOperator.OR) != (file_operator or LogicOperator.OR):
+        log.info(
+            "Keeping the %s %s as it is: its operator is %s and the file has %s.",
+            label, existing.id, existing.logic_operator, file_operator,
+        )
+
+
+def _log_course_and_root_differences(tag: Tag, state: _RunCompetencyState, competency: FileCompetency) -> None:
+    """Log how the operators of ``tag``'s existing root group and course-level group differ from the file's."""
+    root = CompetencyCriteriaGroup.objects.filter(tag=tag, parent=None).first()
+    if root is not None:
+        _log_operator_difference("root group", root, competency.root_logic_operator)
+    if state.course_group is not None:
+        _log_operator_difference("course-level group", state.course_group, competency.course_group.logic_operator)
+
+
+def _import_competency(tag: Tag, run: CourseRun, competency: FileCompetency) -> tuple[int, int] | None:
+    """
+    Create the groups and rules ``competency`` states that ``run`` doesn't already hold, and return how many of each.
+
+    Return None, creating nothing, when the competency's course-level group is archived, or when a taxonomy
+    relative of ``tag`` already has a live rule in ``run``. Otherwise log each way the operator of the existing
+    root group or course-level group differs from the file's, and change neither.
+    Must run inside the transaction holding the tag and course-run locks.
+    """
+    state = _load_run_competency_state(tag, run)
+    if state.course_group is not None and state.course_group.archived:
+        log.info("Skipping competency %s: its course-level group in %s is archived.", tag.id, run.course_key)
+        return None
+    relative_ids = _get_ancestor_and_descendant_tag_ids(tag)
+    if relative_ids and get_courses_with_live_criteria(relative_ids, course=run):
+        log.info("Skipping competency %s: a taxonomy relative already has a live rule in %s.", tag.id, run.course_key)
+        return None
+    _log_course_and_root_differences(tag, state, competency)
+    assert tag.taxonomy_id is not None  # narrowing for mypy; callers resolve competency tags only
+    tagged_object_ids = ObjectTag.objects.unarchived().filter(
+        tag=tag, object_id__in=_file_object_ids(competency.course_group),
+    ).values_list("object_id", flat=True)
+    context = _ImportContext(
+        tag=tag, run=run, profile=_get_applicable_rule_profile(tag.taxonomy_id),
+        tagged_object_ids=frozenset(tagged_object_ids), state=state,
+    )
+    plans = _plan_groups(competency.course_group, context)
+    if not plans:
+        log.info("Competency %s has no rule to import into %s.", tag.id, run.course_key)
+        return 0, 0
+    course_group = _get_or_create_course_level_group(
+        tag, run,
+        root_logic_operator=competency.root_logic_operator,
+        course_logic_operator=competency.course_group.logic_operator,
+    )
+    return _write_groups(tag, run, course_group, plans)
+
+
+def _resolve_competency_tag(competency: FileCompetency) -> Tag | None:
+    """Return the live competency Tag ``competency`` names, or None (logged) if this instance has none."""
+    taxonomy = tagging_api.get_taxonomy_by_export_id(competency.taxonomy_export_id)
+    if taxonomy is None or not is_competency_taxonomy(taxonomy):
+        log.info("Skipping competency %r: no live competency taxonomy %r.", competency.tag_external_id,
+                 competency.taxonomy_export_id)
+        return None
+    try:
+        tag = taxonomy.tag_for_external_id(competency.tag_external_id)
+    except (Tag.DoesNotExist, ValueError) as exc:
+        log.info("Skipping competency %r: taxonomy %r has no such tag: %s", competency.tag_external_id,
+                 competency.taxonomy_export_id, exc)
+        return None
+    if tag.archived:
+        log.info("Skipping competency %r: its tag is archived.", competency.tag_external_id)
+        return None
+    return tag
+
+
+def _resolve_competencies(competencies: list[FileCompetency]) -> tuple[list[tuple[Tag, FileCompetency]], int]:
+    """Return the competencies that resolve to a Tag, in file order, and how many were skipped."""
+    resolved = [(_resolve_competency_tag(competency), competency) for competency in competencies]
+    counts: dict[int, int] = {}
+    for tag, _competency in resolved:
+        if tag is not None:
+            counts[tag.id] = counts.get(tag.id, 0) + 1
+    kept = []
+    for tag, competency in resolved:
+        if tag is not None and counts[tag.id] > 1:
+            log.info(
+                "Skipping competency %r: the file lists tag %s more than once.", competency.tag_external_id, tag.id,
+            )
+        elif tag is not None:
+            kept.append((tag, competency))
+    return kept, len(competencies) - len(kept)
+
+
+def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes) -> None:
+    """
+    Add the competency criteria in a course export's criteria file to the course run ``course_key`` names.
+
+    UNSTABLE: the criteria-authoring family is incomplete, so this function's signature may change
+    without a deprecation cycle. The ``version`` in the file is the stable contract.
+
+    Matches each competency's groups and rules in the file to what the run already has, and adds only what is
+    missing: a rule goes into the existing group its file group matches, or into a new group when none matches.
+    A rule the file puts on the course-level group itself gets a new group of its own, as authoring would make
+    one. A group nested inside one of the course-level group's groups is a shape authoring can't make, so
+    its competency is skipped.
+    Existing groups and rules are never changed or removed, except that an archived root group is reactivated.
+    A new group below the course level takes the file group's operator, or OR when that is null, as authoring does.
+    The import logs where an existing group's, course-level group's, or root group's operator differs from the file's,
+    and a null operator counts as OR in these comparisons.
+    A competency whose course-level group is archived is skipped, as is a rule whose archived counterpart sits in
+    the matching group. The blocks must already carry the competency's tag, as a tags import leaves them. This
+    function never changes learner status, Tags, or ObjectTags. A competency the destination can't take, a group
+    or rule that can't be imported, and a competency whose taxonomy relative already has a live rule in the run
+    are skipped and logged at info level, and the import logs one info summary line. Its count of skipped
+    competencies includes those the file parser skipped.
+
+    Each competency is imported in its own transaction. An unreadable file, a file of a newer version, or an
+    unknown course run logs one warning and imports nothing. Every other error propagates, and rolls back only
+    the competency it happened in. This function does no permission check.
+
+    :param course_key: the course run to import into.
+    :param contents: the bytes of the criteria file.
+    """
+    try:
+        competencies, parse_skipped = parse_criteria_file(contents, course_key)
+    except CriteriaFileError as exc:
+        log.warning("Not importing competency criteria into %s: %s", course_key, exc)
+        return
+    try:
+        run = get_course_run(course_key)
+    except CourseRun.DoesNotExist:
+        log.warning("Not importing competency criteria: no course run %s.", course_key)
+        return
+    resolved, resolve_skipped = _resolve_competencies(competencies)
+    skipped = parse_skipped + resolve_skipped
+    groups = rules = 0
+    for tag, competency in resolved:
+        with transaction.atomic():
+            # The tag lock, then the course-run lock, in the order associate_competency_criterion() takes
+            # them. The Tag lock serializes the duplicate checks and the course-run lock serializes the dominance
+            # check. Both are check-then-act steps that no database constraint covers: CompetencyCriterion has no
+            # unique constraint on (object_tag, group), and the dominance check spans several tags. The Tag lock
+            # also keeps this import's inserts out of the emptiness-check window of
+            # delete_or_archive_competency_criterion(), which relies on every creator holding it. The
+            # CompetencyCourseRun row is created first, since a locking read of a missing row locks nothing.
+            Tag.objects.select_for_update().get(pk=tag.pk)
+            CompetencyCourseRun.objects.get_or_create(course_run=run)
+            CompetencyCourseRun.objects.select_for_update().get(pk=run.pk)
+            counts = _import_competency(tag, run, competency)
+        if counts is None:
+            skipped += 1
+        else:
+            groups += counts[0]
+            rules += counts[1]
+    log.info(
+        "Imported competency criteria into %s: created %d groups below the course level and %d rules, "
+        "skipped %d competencies.",
+        course_key, groups, rules, skipped,
+    )
 
 
 def record_graded_object_statuses(*, user_id: int, scores: Sequence[GradedObjectScore]) -> int:
