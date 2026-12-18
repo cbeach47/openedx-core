@@ -119,7 +119,7 @@ rule for a block the file group names:
   ordering, and the import logs when its name or operator differs from the file's.
 - With no match, a new group is created with the file group's name, ordering, and operator.
 - With two or more matches, the file group is skipped whole. This also happens on a re-import when the same block
-  has rules in two groups of the run, which the format allows.
+  has rules in two groups of the run, which authoring allows.
 
 For example, an author has already built two groups in the run:
 
@@ -173,8 +173,8 @@ when ``version`` or ``competencies`` is missing or malformed, when ``version`` i
 ``CRITERIA_FILE_VERSION``, or when the course run is unknown. Keys it does not know are ignored.
 
 It imports each competency in its own transaction, so a failure that is not one of the skips above propagates and
-rolls back only that competency. Competencies imported before it stay, the ones after it are not attempted, and a
-second import adds the rest.
+rolls back only that competency. Competencies imported before it stay, the ones after it are not attempted, the
+summary line is not logged, and a second import adds the rest.
 
 Keys
 ----
