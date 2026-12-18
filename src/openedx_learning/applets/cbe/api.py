@@ -1469,7 +1469,7 @@ def _plan_rule(
 
 
 def _candidate_groups(file_group: FileGroup, context: _ImportContext) -> list[CompetencyCriteriaGroup]:
-    """Return the live bottom-tier groups of the run that hold a rule for a block of ``file_group`` names."""
+    """Return the live bottom-tier groups of the run that hold a rule for any block ``file_group`` lists."""
     file_object_ids = {criterion.object_id for criterion in file_group.criteria}
     state = context.state
     return [group for group in state.live_leaves if state.live_object_ids.get(group.id, frozenset()) & file_object_ids]
@@ -1487,7 +1487,11 @@ def _log_group_difference(existing: CompetencyCriteriaGroup, file_group: FileGro
 def _plan_group(
     file_group: FileGroup, existing: CompetencyCriteriaGroup | None, context: _ImportContext,
 ) -> _GroupPlan | None:
-    """Return the plan for ``file_group`` in ``existing`` (None: a new group), or None if nothing is to be added."""
+    """
+    Return the plan for ``file_group`` in ``existing``, or in a new group if ``existing`` is None.
+
+    Return None if nothing is to be added.
+    """
     planned = (_plan_rule(criterion, existing, context) for criterion in file_group.criteria)
     rules = [rule for rule in planned if rule is not None]
     if not rules:
@@ -1520,11 +1524,14 @@ def _plan_groups(course_group: FileGroup, context: _ImportContext) -> list[_Grou
     """
     Return the plans for the bottom-tier groups ``course_group`` adds to, leaving out any that add nothing.
 
-    A rule the file puts on the course-level group itself gets a new group of its own, the way authoring adds a
+    Each rule the file puts on the course-level group itself gets a new group of its own, the way authoring adds a
     criterion without a group. That group has the default name and ordering and the OR operator.
     """
-    own_rules = FileGroup(name="", ordering=0, logic_operator="OR", criteria=course_group.criteria, groups=())
-    plans = [_plan_group(own_rules, None, context)]
+    own_groups = (
+        FileGroup(name="", ordering=0, logic_operator="OR", criteria=(criterion,), groups=())
+        for criterion in course_group.criteria
+    )
+    plans = [_plan_group(own_group, None, context) for own_group in own_groups]
     plans.extend(_plan_file_group(file_group, context) for file_group in course_group.groups)
     return [plan for plan in plans if plan is not None]
 
@@ -1677,8 +1684,8 @@ def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes
     for tag, competency in resolved:
         with transaction.atomic():
             # The tag lock, then the course-run lock, in the order associate_competency_criterion() takes
-            # them. Both serialize the dominance and duplicate checks, which are check-then-act that no
-            # database constraint covers.
+            # them. Both serialize the dominance and duplicate checks, which are check-then-act steps that
+            # no database constraint covers.
             Tag.objects.select_for_update().get(pk=tag.pk)
             CompetencyCourseRun.objects.get_or_create(course_run=run)
             CompetencyCourseRun.objects.select_for_update().get(pk=run.pk)
