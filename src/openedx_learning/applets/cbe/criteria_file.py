@@ -61,7 +61,7 @@ class FileCompetency:
 
 
 class _InvalidEntry(Exception):
-    """An entry of the file breaks a rule; the message says which."""
+    """An entry of the file doesn't follow the format; the message says how."""
 
 
 def render_criteria_file(competencies: list[dict[str, Any]]) -> str:
@@ -115,7 +115,7 @@ def _parse_criteria(
     entries: list[Any], course_key: CourseKey, list_label: str, competency: str,
 ) -> tuple[FileCriterion, ...]:
     """
-    Return the criteria in ``entries``, skipping and logging each one that breaks a rule.
+    Return the criteria in ``entries``, skipping and logging each one that doesn't follow the format.
 
     Of several criteria for one block, only the first is kept, as authoring allows one rule per block in a group.
     The log of a dropped duplicate names the list with ``list_label``, such as ``"group 'Essays'"`` or
@@ -225,9 +225,9 @@ def parse_criteria_file(contents: bytes, course_key: CourseKey) -> list[FileComp
 
     Raise ``CriteriaFileError`` if the file can't be read as a whole: it isn't JSON, its top level or
     ``version`` or ``competencies`` is malformed, or its ``version`` is newer than this instance reads.
-    A competency that breaks a rule, at any depth of its group tree, is skipped and logged at info. A
-    criterion that breaks a rule, or repeats a block already in its list, is skipped and logged on its own, and its
-    competency is kept.
+    A competency that doesn't follow the format at any depth of its group tree, or that has a group nested inside
+    one of the course-level group's groups, is skipped and logged at info. A criterion that doesn't follow the format,
+    or repeats a block already in its list, is skipped and logged on its own, and its competency is kept.
     """
     parsed: list[FileCompetency] = []
     for entry in _load_document(contents):

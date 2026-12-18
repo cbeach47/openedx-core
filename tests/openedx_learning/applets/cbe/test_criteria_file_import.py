@@ -10,7 +10,13 @@ from django.core.exceptions import ValidationError
 
 import openedx_learning.applets.cbe.api as cbe_api
 from openedx_catalog.models import CourseRun
-from openedx_learning.api import associate_competency_criterion, import_competency_criteria_for_course
+from openedx_learning.api import (
+    associate_competency_criterion,
+    bulk_update_competency_criteria,
+    delete_or_archive_competency_criterion,
+    export_competency_criteria_for_course,
+    import_competency_criteria_for_course,
+)
 from openedx_learning.applets.cbe.api import _create_leaf_group
 from openedx_learning.models import (
     CompetencyCriteriaGroup,
@@ -89,7 +95,7 @@ def _snapshot_group(group, *, with_ordering):
     children = sorted(
         (_snapshot_group(child, with_ordering=True)
          for child in CompetencyCriteriaGroup.objects.filter(parent=group, archived=False)),
-        key=lambda s: (s["ordering"], s["name"]),
+        key=lambda s: (s["ordering"], s["name"], s["criteria"]),
     )
     result = {"name": group.name, "logic_operator": group.logic_operator, "criteria": criteria, "groups": children}
     if with_ordering:
@@ -784,6 +790,63 @@ def test_course_level_rule_gets_a_group_of_its_own(caplog, tag, course_run):
     assert _api_log(caplog) == [_summary(course_run, 2, 2)]
 
 
+def test_course_level_rules_each_get_a_group_of_their_own(caplog, tag, course_run):
+    caplog.set_level(logging.INFO)
+    _tag_blocks(tag, course_run, "s0", "s1")
+    contents = _competency(tag, criteria=[_criterion("s0"), _criterion("s1")], course_operator="AND")
+    _import(course_run, contents)
+    assert _snapshot(tag, course_run) == {
+        "name": f"{tag.value} — {course_run.title}", "logic_operator": "AND", "criteria": [], "groups": [
+            _essays(["s0"], name="", operator="OR"), _essays(["s1"], name="", operator="OR"),
+        ],
+    }
+    assert _api_log(caplog) == [_summary(course_run, 2, 2)]
+    rows_before = list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())
+    snapshot_before = _snapshot(tag, course_run)
+    history_before = _history_per_row()
+    caplog.clear()
+    _import(course_run, contents)
+    assert (list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())) == rows_before
+    assert _snapshot(tag, course_run) == snapshot_before
+    _assert_history_kept(history_before)
+    assert _api_log(caplog) == [_no_rule(tag, course_run), _summary(course_run, 0, 0)]
+
+
+@pytest.mark.usefixtures("allow_object_level_tagging")
+def test_block_in_two_file_groups_blocks_both_on_reimport(caplog, tag, course_run, user):
+    _tag_blocks(tag, course_run, "s1", "s2", "s3")
+    contents = _competency(tag, _group(_criterion("s1"), _criterion("s2")), _group(
+        _criterion("s1"), _criterion("s3"), name="B", ordering=1,
+    ))
+    _import(course_run, contents)
+    assert _snapshot(tag, course_run)["groups"] == [_essays(["s1", "s2"], name="Essays"), _essays(
+        ["s1", "s3"], name="B", ordering=1,
+    )]
+    group_ids = sorted(CompetencyCriteriaGroup.objects.filter(tag=tag, parent__course=course_run).values_list(
+        "id", flat=True,
+    ))
+    s2_rule = CompetencyCriterion.objects.get(object_tag__object_id=usage_key(course_run, "s2"))
+    assert not delete_or_archive_competency_criterion(s2_rule.id, user).archived
+    rows_before = list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())
+    history_before = _history_per_row()
+    caplog.clear()
+    caplog.set_level(logging.INFO)
+    _import(course_run, contents)
+    assert (list(CompetencyCriteriaGroup.objects.values()), list(CompetencyCriterion.objects.values())) == rows_before
+    assert _snapshot(tag, course_run)["groups"] == [_essays(["s1"], name="Essays"), _essays(
+        ["s1", "s3"], name="B", ordering=1,
+    )]
+    assert not CompetencyCriterion.objects.filter(object_tag__object_id=usage_key(course_run, "s2")).exists()
+    _assert_history_kept(history_before)
+    ids = ", ".join(str(group_id) for group_id in group_ids)
+    assert _api_log(caplog) == [
+        (logging.INFO, f"Skipping the file group 'Essays': its blocks have rules in 2 groups of the run ({ids})."),
+        (logging.INFO, f"Skipping the file group 'B': its blocks have rules in 2 groups of the run ({ids})."),
+        _no_rule(tag, course_run),
+        _summary(course_run, 0, 0),
+    ]
+
+
 def test_course_level_rule_is_not_duplicated_on_reimport(caplog, tag, course_run):
     _tag_blocks(tag, course_run, "s0")
     contents = _competency(tag, criteria=[_criterion("s0")])
@@ -1010,3 +1073,102 @@ def test_import_never_touches_learner_status(tag, course_run, default_rule_profi
     ) == before
     new_rule = _criterion_of(group, "s2")
     assert not StudentCompetencyCriterionStatus.objects.filter(criterion=new_rule).exists()
+
+
+def _export(run, *block_ids) -> str | None:
+    return export_competency_criteria_for_course(run.course_key, [usage_key(run, block_id) for block_id in block_ids])
+
+
+def _author(tag, run, default_rule_profile) -> None:
+    """
+    Build Essays (AND) [s1 on the profile, s2 at 85%] and Quizzes (OR) [s3, s4] with the authoring API.
+
+    A queryset update sets the names and ordering, which the API can't.
+    """
+    _tag_blocks(tag, run, "s1", "s2", "s3", "s4")
+    essays = associate_competency_criterion(
+        tag.id, usage_key(run, "s1"), logic_operator="AND", rule_profile_id=default_rule_profile.id,
+    ).group
+    associate_competency_criterion(
+        tag.id, usage_key(run, "s2"), group_id=essays.id,
+        rule_type_override="Grade", rule_payload_override={**PROFILE_80, "value": 0.85},
+    )
+    quizzes = associate_competency_criterion(
+        tag.id, usage_key(run, "s3"), logic_operator="OR", rule_profile_id=default_rule_profile.id,
+    ).group
+    associate_competency_criterion(
+        tag.id, usage_key(run, "s4"), group_id=quizzes.id, rule_profile_id=default_rule_profile.id,
+    )
+    CompetencyCriteriaGroup.objects.filter(pk=essays.pk).update(name="Essays", ordering=0)
+    CompetencyCriteriaGroup.objects.filter(pk=quizzes.pk).update(name="Quizzes", ordering=1)
+
+
+def _without_course_group_name(text) -> dict:
+    """Return the parsed file without the course-level group's label, which authoring names after the run."""
+    document = json.loads(text)
+    for competency in document["competencies"]:
+        del competency["course_group"]["name"]
+    return document
+
+
+@pytest.mark.usefixtures("allow_object_level_tagging")
+def test_round_trip_with_the_export(caplog, *, tag, course_run, organization, default_rule_profile, user):
+    caplog.set_level(logging.INFO)
+    _author(tag, course_run, default_rule_profile)
+    source_text = _export(course_run, "s1", "s2", "s3", "s4")
+    new_run = make_course_run(organization, "Python200", "Spring2027")
+    _tag_blocks(tag, new_run, "s1", "s2", "s3", "s4")
+    import_competency_criteria_for_course(new_run.course_key, source_text.encode())
+    assert _api_log(caplog) == [_summary(new_run, 2, 4)]
+    assert _without_course_group_name(_export(new_run, "s1", "s2", "s3", "s4")) == _without_course_group_name(
+        source_text
+    )
+    assert _export(course_run, "s1", "s2", "s3", "s4") == source_text
+    rule = CompetencyCriterion.objects.get(group__parent__course=new_run, object_tag__object_id__endswith="block@s3")
+    assert not delete_or_archive_competency_criterion(rule.id, user).archived
+    assert _snapshot(tag, new_run)["groups"] == [
+        _essays(["s1", "s2"]), _essays(["s4"], name="Quizzes", operator="OR", ordering=1),
+    ]
+    assert _export(course_run, "s1", "s2", "s3", "s4") == source_text
+
+
+def test_blank_external_id_resolves_where_the_taxonomy_import_wrote_the_old_id(
+    tag, course_run, organization, default_rule_profile,
+):
+    _author(tag, course_run, default_rule_profile)
+    Tag.objects.filter(pk=tag.pk).update(external_id="")
+    source_text = _export(course_run, "s1", "s2", "s3", "s4")
+    assert [c["tag_external_id"] for c in json.loads(source_text)["competencies"]] == [str(tag.id)]
+    Tag.objects.filter(pk=tag.pk).update(external_id=str(tag.id))
+    new_run = make_course_run(organization, "Python200", "Spring2027")
+    _tag_blocks(tag, new_run, "s1", "s2", "s3", "s4")
+    import_competency_criteria_for_course(new_run.course_key, source_text.encode())
+    assert _snapshot(tag, new_run)["groups"] == [
+        _essays(["s1", "s2"]), _essays(["s3", "s4"], name="Quizzes", operator="OR", ordering=1),
+    ]
+
+
+@pytest.mark.usefixtures("allow_object_level_tagging")
+def test_imported_rules_can_be_edited_like_authored_ones(tag, course_run, user):
+    _tag_blocks(tag, course_run, "s1", "s2")
+    _import(course_run, _competency(tag, _group(_criterion("s1"))))
+    group = CompetencyCriteriaGroup.objects.get(tag=tag, name="Essays")
+    imported = group.criteria.get()
+    override = {**PROFILE_80, "value": 0.6}
+
+    added = associate_competency_criterion(tag.id, usage_key(course_run, "s2"), group_id=group.id)
+    assert (added.group_id, added.object_tag.object_id) == (group.id, usage_key(course_run, "s2"))
+    assert _snapshot(tag, course_run)["groups"] == [_essays(["s1", "s2"])]
+
+    bulk_update_competency_criteria(
+        [imported.id], group.id, rule_type_override="Grade", rule_payload_override=override, user=user,
+    )
+    imported.refresh_from_db()
+    assert (imported.rule_profile_id, imported.rule_type_override, imported.rule_payload_override) == (
+        None, "Grade", override,
+    )
+
+    result = delete_or_archive_competency_criterion(imported.id, user)
+    assert (result.id, result.archived) == (imported.id, False)
+    assert not CompetencyCriterion.objects.filter(pk=imported.id).exists()
+    assert _snapshot(tag, course_run)["groups"] == [_essays(["s2"])]
