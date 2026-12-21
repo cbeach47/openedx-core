@@ -41,6 +41,7 @@ from openedx_learning.applets.cbe.api import (
     _create_leaf_group,
     _fetch_criteria_in_group_order,
     _find_active_groups,
+    _get_or_create_course_level_group,
     _scope_groups_to_requested_course_runs,
 )
 from openedx_learning.models import (
@@ -405,6 +406,65 @@ def test_create_leaf_group_adds_a_course_level_group_beside_an_archived_one(
     assert root.archived is False
     archived_course_level.refresh_from_db()
     assert archived_course_level.archived is True
+
+
+def test_course_level_group_helper_sets_operators_only_when_it_creates_the_rows(
+    tag: Tag, course_run: CourseRun
+) -> None:
+    """The operators are creation defaults: a second call with other operators changes neither row."""
+    course_group = _get_or_create_course_level_group(
+        tag, course_run, root_logic_operator=LogicOperator.AND, course_logic_operator=LogicOperator.OR,
+    )
+    assert course_group.parent is not None
+    assert (course_group.logic_operator, course_group.parent.logic_operator) == (LogicOperator.OR, LogicOperator.AND)
+    assert course_group.name == f"{tag.value} — {course_run.title}"
+
+    again = _get_or_create_course_level_group(
+        tag, course_run, root_logic_operator=LogicOperator.OR, course_logic_operator=LogicOperator.AND,
+    )
+
+    assert again.pk == course_group.pk
+    assert again.parent is not None
+    assert (again.logic_operator, again.parent.logic_operator) == (LogicOperator.OR, LogicOperator.AND)
+
+
+def test_course_level_group_helper_revives_an_archived_root(
+    tag: Tag, course_run: CourseRun, organization: Organization
+) -> None:
+    """With the root and another run's course-level group archived, the helper revives only the root."""
+    other_course_run = make_course_run(organization, "Python200", "Fall2026")
+    root = CompetencyCriteriaGroup.objects.create(tag=tag, parent=None, archived=True)
+    other_group = create_course_level_group(tag, other_course_run, root, archived=True)
+
+    course_group = _get_or_create_course_level_group(tag, course_run)
+
+    root.refresh_from_db()
+    other_group.refresh_from_db()
+    assert course_group.parent_id == root.id
+    assert course_group.course_id == course_run.id
+    assert root.archived is False
+    assert other_group.archived is True
+    assert CompetencyCriteriaGroup.objects.filter(tag=tag, parent__isnull=True).count() == 1
+
+
+def test_course_level_group_helper_rejects_an_archived_course_level_group(tag: Tag, course_run: CourseRun) -> None:
+    """An archived course-level group for the run raises a ValidationError keyed "object_id"."""
+    course_group = _get_or_create_course_level_group(tag, course_run)
+    course_group.archived = True
+    course_group.save()
+
+    with pytest.raises(ValidationError) as exc_info:
+        _get_or_create_course_level_group(tag, course_run)
+
+    assert exc_info.value.message_dict == {
+        "object_id": [(
+            "The course-level CompetencyCriteriaGroup for this competency and course is archived "
+            f"and no longer accepts new associations: group {course_group.id}."
+        )]
+    }
+    course_group.refresh_from_db()
+    assert course_group.archived is True
+    assert CompetencyCriteriaGroup.objects.filter(tag=tag, course=course_run).count() == 1
 
 
 # ==============================================================================================
