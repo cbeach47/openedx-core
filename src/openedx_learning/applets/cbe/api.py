@@ -463,7 +463,7 @@ def _get_or_create_course_level_group(
 
     The root and course-level lookups need no lock of their own: the unique constraints hold one
     root per tag and one course-level group per tag and course, and ``get_or_create()`` recovers
-    from a concurrent insert. The caller's tag lock is for ``_reject_duplicate_criterion()``. The delete path
+    from a concurrent insert. The caller's tag lock is for its duplicate checks. The delete path
     relies on the same lock to keep the caller's inserts out of its emptiness-check window.
 
     An archived root is reactivated in place. Raises ValidationError (keyed "object_id") if the
@@ -1329,6 +1329,7 @@ class _ImportContext:
     """What planning one competency's import reads from the destination."""
 
     tag: Tag
+    tag_external_id: str
     run: CourseRun
     profile: CompetencyRuleProfile | None
     tagged_object_ids: frozenset[str]
@@ -1399,7 +1400,7 @@ def _note_present_rule(criterion: FileCriterion, where: str, context: _ImportCon
     existing_rules = [get_effective_competency_rule(rule) for rule in present]
     if file_rule not in [(rule.rule_type, rule.rule_payload) for rule in existing_rules]:
         log.info(
-            "Keeping the existing rule on %s instead of adding the file's for %s: the file has %s %s, the run has %s.",
+            "Keeping the existing rule on %s instead of adding the file's for %s: the file has %r %s, the run has %s.",
             criterion.object_id, where, criterion.rule_type, criterion.rule_payload,
             "; ".join(f"{rule.rule_type} {rule.rule_payload}" for rule in existing_rules),
         )
@@ -1421,7 +1422,7 @@ def _blocked_in_target(
     return False
 
 
-def _rule_plan(criterion: FileCriterion, where: str, context: _ImportContext) -> _RulePlan | None:
+def _choose_threshold(criterion: FileCriterion, where: str, context: _ImportContext) -> _RulePlan | None:
     """Return the profile or override rule to create for ``criterion``, or None (logged) if its override is rejected."""
     profile = context.profile
     file_rule = (criterion.rule_type, criterion.rule_payload)
@@ -1452,7 +1453,7 @@ def _plan_rule(
     ``target`` is the destination group, or None when the group doesn't exist yet. A block that already has a live
     rule anywhere in the run gets none, and neither does one whose archived rule sits in ``target``.
     """
-    where = f"a new group under tag {context.tag.id}" if target is None else f"group {target.id}"
+    where = f"a new group of competency {context.tag_external_id!r}" if target is None else f"group {target.id}"
     if _note_present_rule(criterion, where, context):
         return None
     if criterion.object_id not in context.tagged_object_ids:
@@ -1462,7 +1463,7 @@ def _plan_rule(
         return None
     if _blocked_in_target(criterion, target, where, context):
         return None
-    plan = _rule_plan(criterion, where, context)
+    plan = _choose_threshold(criterion, where, context)
     if plan is not None and target is not None:
         context.planned.add((target.id, criterion.object_id))
     return plan
@@ -1479,10 +1480,10 @@ def _log_group_difference(existing: CompetencyCriteriaGroup, file_group: FileGro
     """
     Log, at info level, how the matched ``existing`` group's name or operator differs from the file's.
 
-    A null operator in the file counts as OR, which is what the import stores for a new group.
+    A null operator on either side counts as OR, as grading treats it.
     """
     file_operator = file_group.logic_operator or LogicOperator.OR
-    if (existing.name, existing.logic_operator) != (file_group.name, file_operator):
+    if (existing.name, existing.logic_operator or LogicOperator.OR) != (file_group.name, file_operator):
         log.info(
             "Keeping group %s as it is: it is %r (%s) and the file has %r (%s).",
             existing.id, existing.name, existing.logic_operator, file_group.name, file_operator,
@@ -1609,11 +1610,17 @@ def _import_competency(tag: Tag, run: CourseRun, competency: FileCompetency) -> 
     """
     state = _load_run_competency_state(tag, run)
     if state.course_group is not None and state.course_group.archived:
-        log.info("Skipping competency %s: its course-level group in %s is archived.", tag.id, run.course_key)
+        log.info(
+            "Skipping competency %r: its course-level group in %s is archived.", competency.tag_external_id,
+            run.course_key,
+        )
         return None
     relative_ids = _get_ancestor_and_descendant_tag_ids(tag)
     if relative_ids and get_courses_with_live_criteria(relative_ids, course=run):
-        log.info("Skipping competency %s: a taxonomy relative already has a live rule in %s.", tag.id, run.course_key)
+        log.info(
+            "Skipping competency %r: a taxonomy relative already has a live rule in %s.", competency.tag_external_id,
+            run.course_key,
+        )
         return None
     _log_course_and_root_differences(tag, state, competency)
     assert tag.taxonomy_id is not None  # narrowing for mypy; callers resolve competency tags only
@@ -1621,12 +1628,13 @@ def _import_competency(tag: Tag, run: CourseRun, competency: FileCompetency) -> 
         tag=tag, object_id__in=_file_object_ids(competency.course_group),
     ).values_list("object_id", flat=True)
     context = _ImportContext(
-        tag=tag, run=run, profile=_get_applicable_rule_profile(tag.taxonomy_id),
+        tag=tag, tag_external_id=competency.tag_external_id, run=run,
+        profile=_get_applicable_rule_profile(tag.taxonomy_id),
         tagged_object_ids=frozenset(tagged_object_ids), state=state,
     )
     plans = _plan_groups(competency.course_group, context)
     if not plans:
-        log.info("Competency %s has no rule to import into %s.", tag.id, run.course_key)
+        log.info("Competency %r has no rule to import into %s.", competency.tag_external_id, run.course_key)
         return 0, 0
     course_group = _get_or_create_course_level_group(
         tag, run,
@@ -1648,6 +1656,12 @@ def _resolve_competency_tag(competency: FileCompetency) -> Tag | None:
     except (Tag.DoesNotExist, ValueError) as exc:
         log.info("Skipping competency %r: taxonomy %r has no such tag: %s", competency.tag_external_id,
                  competency.taxonomy_export_id, exc)
+        return None
+    except Tag.MultipleObjectsReturned:
+        log.info(
+            "Skipping competency %r: taxonomy %r has more than one tag with that external_id, ignoring case.",
+            competency.tag_external_id, competency.taxonomy_export_id,
+        )
         return None
     if tag.archived:
         log.info("Skipping competency %r: its tag is archived.", competency.tag_external_id)
@@ -1691,14 +1705,18 @@ def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes
     and a null operator counts as OR in these comparisons.
     A competency whose course-level group is archived is skipped, as is a rule whose archived counterpart sits in
     the matching group. The blocks must already carry the competency's tag, as a tags import leaves them. This
-    function never changes learner status, Tags, or ObjectTags. A competency the destination can't take, a group
-    or rule that can't be imported, and a competency whose taxonomy relative already has a live rule in the run
-    are skipped and logged at info level, and the import logs one info summary line. Its count of skipped
-    competencies includes those the file parser skipped.
+    function never changes learner status or Tags. It doesn't tag blocks, except that it can re-add a tag removed
+    from a block while the import runs. A competency the destination can't take, a group or rule that can't
+    be imported, and a competency whose taxonomy relative already has a live rule in the run are skipped and
+    logged at info level, and the import logs one info summary line. Its count of skipped competencies includes
+    those the file parser skipped.
 
-    Each competency is imported in its own transaction. An unreadable file, a file of a newer version, or an
-    unknown course run logs one warning and imports nothing. Every other error propagates, and rolls back only
-    the competency it happened in. This function does no permission check.
+    Each competency is imported in its own transaction, so ``import_competency_criteria_for_course()`` must be
+    called outside any transaction; inside one, it raises RuntimeError when it reaches the first competency to
+    import.
+    An unreadable file, a file of a newer version, or an unknown course run logs one warning and imports nothing.
+    Every other error propagates, and rolls back only the competency it happened in. This function does no
+    permission check.
 
     :param course_key: the course run to import into.
     :param contents: the bytes of the criteria file.
@@ -1717,7 +1735,7 @@ def import_competency_criteria_for_course(course_key: CourseKey, contents: bytes
     skipped = parse_skipped + resolve_skipped
     groups = rules = 0
     for tag, competency in resolved:
-        with transaction.atomic():
+        with transaction.atomic(durable=True):
             # The tag lock, then the course-run lock, in the order associate_competency_criterion() takes
             # them. The Tag lock serializes the duplicate checks and the course-run lock serializes the dominance
             # check. Both are check-then-act steps that no database constraint covers: CompetencyCriterion has no

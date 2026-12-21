@@ -7,6 +7,7 @@ from collections import Counter
 import pytest
 from django.apps import apps
 from django.core.exceptions import ValidationError
+from django.db import transaction
 
 import openedx_learning.applets.cbe.api as cbe_api
 from openedx_catalog.models import CourseRun
@@ -142,6 +143,7 @@ def test_import_reuses_the_tags_import_object_tags(tag, course_run):
 def test_threshold_follows_the_file(
     source, file_value, destination_value, expect_profile, *, tag, course_run, default_rule_profile,
 ):
+    assert (default_rule_profile.rule_type, default_rule_profile.rule_payload) == ("Grade", PROFILE_80)
     default_rule_profile.rule_payload["value"] = destination_value
     default_rule_profile.save()
     _tag_blocks(tag, course_run, "s1")
@@ -187,7 +189,7 @@ def test_rejected_override_skips_only_its_rule(rule_type, payload, reason, *, ta
         and r.getMessage().startswith("Skipping the rule")
     ]
     assert rule_skips == [(
-        f"Skipping the rule on {usage_key(course_run, 's1')} in a new group under tag {tag.id}: "
+        f"Skipping the rule on {usage_key(course_run, 's1')} in a new group of competency {tag.external_id!r}: "
         f"its override is not accepted here: {reason}"
     )]
 
@@ -223,8 +225,9 @@ def _skipped_case(case, tag, course_run, competency_taxonomy):
     "free_text", "relative_has_live_rule", "listed_twice",
 ])
 def test_competency_the_destination_cannot_take_is_skipped(
-    case, *, tag, other_tag, course_run, competency_taxonomy, default_rule_profile,
+    case, *, tag, other_tag, course_run, competency_taxonomy, default_rule_profile, caplog,
 ):
+    caplog.set_level(logging.INFO)
     _tag_blocks(other_tag, course_run, "o1")
     entries: list[dict]
     relative = None
@@ -253,6 +256,49 @@ def test_competency_the_destination_cannot_take_is_skipped(
         assert relative_before is not None
         assert _snapshot(relative, course_run) == relative_before
     assert _snapshot(other_tag, course_run)["groups"][0]["criteria"] == ["o1"]
+    no_live_taxonomy = "Skipping competency {!r}: no live competency taxonomy {!r}."
+    skip_lines = {
+        "no_taxonomy": [no_live_taxonomy.format(tag.external_id, "nope")],
+        "plain_taxonomy": [no_live_taxonomy.format("plain", "plain-v1")],
+        "no_tag": [(
+            f"Skipping competency 'missing': taxonomy {tag.taxonomy.export_id!r} has no such tag: "
+            "Tag matching query does not exist."
+        )],
+        "archived_tag": [f"Skipping competency {tag.external_id!r}: its tag is archived."],
+        "archived_taxonomy": [no_live_taxonomy.format(tag.external_id, tag.taxonomy.export_id)],
+        "free_text": [(
+            "Skipping competency 'free': taxonomy 'free-v1' has no such tag: "
+            "tag_for_external_id() doesn't work for free text taxonomies."
+        )],
+        "relative_has_live_rule": [(
+            f"Skipping competency {entries[0]['tag_external_id']!r}: a taxonomy relative already has a live rule in "
+            f"{course_run.course_key}."
+        )],
+        "listed_twice": [f"Skipping competency {tag.external_id!r}: the file lists tag {tag.id} more than once."] * 2,
+    }[case]
+    assert _api_log(caplog) == [
+        *[(logging.INFO, line) for line in skip_lines],
+        _summary(course_run, 1, 1, skipped=len(skip_lines)),
+    ]
+
+
+def test_tag_with_two_case_variants_is_skipped(monkeypatch, tag, course_run, caplog):
+    caplog.set_level(logging.INFO)
+    _tag_blocks(tag, course_run, "s1")
+
+    def _ambiguous(_taxonomy, _external_id):
+        raise Tag.MultipleObjectsReturned
+
+    monkeypatch.setattr(Taxonomy, "tag_for_external_id", _ambiguous)
+    _import(course_run, _competency(tag, _group(_criterion("s1"))))
+    assert not CompetencyCriteriaGroup.objects.filter(tag=tag).exists()
+    assert _api_log(caplog) == [
+        (logging.INFO, (
+            f"Skipping competency {tag.external_id!r}: taxonomy {tag.taxonomy.export_id!r} has more than one tag "
+            "with that external_id, ignoring case."
+        )),
+        _summary(course_run, 0, 0, skipped=1),
+    ]
 
 
 def test_untagged_block_skips_only_its_rule(tag, other_tag, course_run):
@@ -336,9 +382,10 @@ def test_relative_imported_earlier_from_the_same_file_skips_the_later_one(
         if r.name == "openedx_learning.applets.cbe.api" and r.levelno == logging.INFO
         and r.getMessage().startswith("Skipping competency")
     ]
-    assert competency_skips == [
-        f"Skipping competency {child.id}: a taxonomy relative already has a live rule in {course_run.course_key}."
-    ]
+    assert competency_skips == [(
+        f"Skipping competency {child.external_id!r}: a taxonomy relative already has a live rule in "
+        f"{course_run.course_key}."
+    )]
 
 
 def test_failure_rolls_back_only_that_competency(monkeypatch, tag, other_tag, course_run):
@@ -447,7 +494,7 @@ def _kept(group, file_name, *, file_operator="AND") -> tuple[int, str]:
 
 
 def _no_rule(tag, run) -> tuple[int, str]:
-    return logging.INFO, f"Competency {tag.id} has no rule to import into {run.course_key}."
+    return logging.INFO, f"Competency {tag.external_id!r} has no rule to import into {run.course_key}."
 
 
 def _history_per_row() -> tuple[Counter, Counter]:
@@ -606,7 +653,7 @@ def test_present_rule_keeps_its_threshold(caplog, *, tag, course_run, default_ru
     assert _api_log(caplog) == [
         (logging.INFO, (
             f"Keeping the existing rule on {usage_key(course_run, 's1')} instead of adding the file's for group "
-            f"{group.id}: the file has Grade {file_payload}, the run has Grade {{'op': 'gte', 'scale': 'percent', "
+            f"{group.id}: the file has 'Grade' {file_payload}, the run has Grade {{'op': 'gte', 'scale': 'percent', "
             "'value': 0.8}."
         )),
         _no_rule(tag, course_run),
@@ -698,7 +745,9 @@ def test_archived_course_level_group_skips_the_competency(
     assert group_history.count() == history_before
     assert _snapshot(other_tag, course_run)["groups"] == [_essays(["o1"])]
     assert _api_log(caplog) == [
-        (logging.INFO, f"Skipping competency {tag.id}: its course-level group in {course_run.course_key} is archived."),
+        (logging.INFO, (
+            f"Skipping competency {tag.external_id!r}: its course-level group in {course_run.course_key} is archived."
+        )),
         _summary(course_run, 1, 1, skipped=1),
     ]
 
@@ -746,12 +795,17 @@ def test_archived_counterpart_in_another_group_does_not_block(caplog, tag, cours
     caplog.set_level(logging.INFO)
     first = _existing_group(tag, course_run, "s1", name="G1", profile=default_rule_profile)
     other = _existing_group(tag, course_run, "s2", "s9", name="G2", ordering=1, profile=default_rule_profile)
-    CompetencyCriterion.objects.filter(pk=_criterion_of(other, "s2").pk).update(archived=True)
+    archived_pk = _criterion_of(other, "s2").pk
+    CompetencyCriterion.objects.filter(pk=archived_pk).update(archived=True)
+    archived_before = list(CompetencyCriterion.objects.filter(pk=archived_pk).values())
     history_before = _history_per_row()
     _import(course_run, _competency(tag, _group(_criterion("s1"), _criterion("s2"))))
     assert _snapshot(tag, course_run)["groups"] == [
         _essays(["s1", "s2"], name="G1"), _essays(["s9"], name="G2", ordering=1),
     ]
+    archived_after = list(CompetencyCriterion.objects.filter(pk=archived_pk).values())
+    assert archived_after == archived_before
+    assert (archived_after[0]["archived"], archived_after[0]["group_id"]) == (True, other.id)
     _assert_history_kept(history_before)
     assert _api_log(caplog) == [_kept(first, 'Essays'), _summary(course_run, 0, 1)]
 
@@ -1011,8 +1065,10 @@ def test_relative_with_only_a_course_level_rule_in_the_file_blocks_a_later_one(
     }
     assert not CompetencyCriteriaGroup.objects.filter(tag=child).exists()
     assert _api_log(caplog) == [
-        (logging.INFO,
-         f"Skipping competency {child.id}: a taxonomy relative already has a live rule in {course_run.course_key}."),
+        (logging.INFO, (
+            f"Skipping competency {child.external_id!r}: a taxonomy relative already has a live rule in "
+            f"{course_run.course_key}."
+        )),
         _summary(course_run, 1, 1, skipped=1),
     ]
 
@@ -1232,6 +1288,31 @@ def test_import_reads_its_state_under_the_locks(
     ]
 
 
+def test_import_reads_the_block_tags_under_the_tag_lock(caplog, run_when_tag_lock_is_taken, tag, course_run):
+    """A tag archived while the import waits for the Tag lock doesn't count as tagging the block."""
+    caplog.set_level(logging.INFO)
+    _tag_blocks(tag, course_run, "s1")
+    run_when_tag_lock_is_taken(lambda: Tag.objects.filter(pk=tag.pk).update(archived=True))
+    _import(course_run, _competency(tag, _group(_criterion("s1"))))
+    assert not CompetencyCriteriaGroup.objects.filter(tag=tag).exists()
+    assert not CompetencyCriterion.objects.exists()
+    assert _api_log(caplog) == [
+        (logging.INFO, (
+            f"Skipping the rule on {usage_key(course_run, 's1')} in a new group of competency "
+            f"{tag.external_id!r}: the block is not tagged with the competency."
+        )),
+        _no_rule(tag, course_run),
+        _summary(course_run, 0, 0),
+    ]
+
+
+def test_importing_inside_a_transaction_raises(tag, course_run):
+    _tag_blocks(tag, course_run, "s1")
+    with transaction.atomic(), pytest.raises(RuntimeError, match="durable atomic block"):
+        _import(course_run, _competency(tag, _group(_criterion("s1"))))
+    assert not CompetencyCriteriaGroup.objects.filter(tag=tag).exists()
+
+
 def test_tag_lookup_ignores_ascii_case(caplog, tag, course_run):
     caplog.set_level(logging.INFO)
     _tag_blocks(tag, course_run, "s1")
@@ -1312,17 +1393,18 @@ def test_null_stored_operators_count_as_or_against_a_file_that_says_or(caplog, t
     _existing_group(tag, course_run, "s1", profile=default_rule_profile)
     CompetencyCriteriaGroup.objects.filter(tag=tag, course=course_run).update(logic_operator=None)
     CompetencyCriteriaGroup.objects.filter(tag=tag, parent=None).update(logic_operator=None)
+    CompetencyCriteriaGroup.objects.filter(tag=tag, name="Essays").update(logic_operator=None)
     _tag_blocks(tag, course_run, "s2")
     groups_before = list(CompetencyCriteriaGroup.objects.order_by("pk").values())
     history_before = _history_per_row()
     _import(course_run, _competency(
-        tag, _group(_criterion("s1"), _criterion("s2")), root_operator="OR", course_operator="OR",
+        tag, _group(_criterion("s1"), _criterion("s2"), operator="OR"), root_operator="OR", course_operator="OR",
     ))
     assert list(CompetencyCriteriaGroup.objects.order_by("pk").values()) == groups_before
     _assert_history_kept(history_before)
     assert _snapshot(tag, course_run) == {
         "name": f"{tag.value} — {course_run.title}", "logic_operator": None, "criteria": [],
-        "groups": [_essays(["s1", "s2"])],
+        "groups": [_essays(["s1", "s2"], operator=None)],
     }
     assert _api_log(caplog) == [_summary(course_run, 0, 1)]
 

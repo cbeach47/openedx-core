@@ -50,8 +50,9 @@ course run ``course_key`` names. ``contents`` is the file's raw bytes. openedx-p
 it imports ``tags.csv``, and never parses the file.
 
 The import only adds. It never changes or removes an existing group or rule, never changes learner status, and never
-changes a Tag or an ``ObjectTag``. The one existing row it changes is an archived root group, which it makes live
-again. It does no permission check. The reasons are in :ref:`openedx-learning-adr-0009`.
+changes a Tag. It doesn't tag blocks, except that it can re-add a tag removed from a block while the import runs. The
+one existing row it changes is an archived root group, which it makes live again. It does no permission check. The
+reasons are in :ref:`openedx-learning-adr-0009`.
 
 Lookups
 ~~~~~~~
@@ -171,14 +172,17 @@ made live again, and its competency is skipped.
 Errors
 ~~~~~~
 
-The function logs one warning and imports nothing when the bytes are not JSON, when the top level is not an object,
-when ``version`` or ``competencies`` is missing or malformed, when ``version`` is newer than
-``CRITERIA_FILE_VERSION``, when the file is nested so deeply that it can't be read, or when the course run is
+``import_competency_criteria_for_course()`` logs one warning and imports nothing when the bytes are not JSON, when the
+top level is not an object, when ``version`` or ``competencies`` is missing or malformed, when ``version`` is newer
+than ``CRITERIA_FILE_VERSION``, when the file is nested so deeply that it can't be read, or when the course run is
 unknown. Keys it does not know are ignored.
 
 It imports each competency in its own transaction, so a failure that is not one of the skips above propagates and
 rolls back only that competency. Competencies imported before it stay, the ones after it are not attempted, the
-summary line is not logged, and a second import adds the rest.
+summary line is not logged, and a second import adds the rest. If the caller of
+``import_competency_criteria_for_course()`` already has a database transaction open, for example inside its own
+``transaction.atomic()`` block, the function raises ``RuntimeError`` when it reaches the first competency to import,
+and imports nothing.
 
 Keys
 ----

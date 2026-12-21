@@ -16,8 +16,8 @@ than authoring makes.
 
 A course import runs in openedx-platform, which calls openedx-core after it imports ``tags.csv``. By then the blocks
 carry their tags again, and the competency criteria are the one thing still missing. The importer must also fit what
-authoring already enforces. Criteria and groups are archived, never edited in place
-(:ref:`openedx-learning-adr-0003`), and an archived criterion keeps blocking a re-add in the same group
+authoring already enforces. Archiving a criterion, or a group other than the root, is permanent
+(:ref:`openedx-learning-adr-0002`, Decision 2), and an archived criterion keeps blocking a re-add in the same group
 (`openedx-core#717 <https://github.com/openedx/openedx-core/issues/717>`__).
 Authoring puts every criterion in a group directly under the course-level group, and the authoring UI, the leaf-group
 checks, and ``get_courses_with_live_criteria()`` assume that.
@@ -72,12 +72,15 @@ Decision
 
 6. **One transaction per competency, with locks.** Each competency is imported in its own ``transaction.atomic()``,
    which takes the ``Tag`` row lock and then the ``CompetencyCourseRun`` row lock, the order
-   ``associate_competency_criterion()`` uses. ``create_competency_criterion()`` takes the Tag lock itself, and the
-   caller must hold the course-run lock for the containment check, so both are required. They serialize check-then-act
-   steps that no database constraint covers. The unit is one competency because the Tag lock covers every course that
-   uses the competency, and a whole-file transaction would hold all of them for the whole import. A failure partway
-   leaves the earlier competencies imported, which is safe because a re-import adds only what is missing. This
-   departs from the ticket's suggestion of one transaction with no row locks.
+   ``associate_competency_criterion()`` uses. The ``atomic()`` block is durable (``durable=True``), which Django
+   refuses to open inside another transaction, so a call inside one raises ``RuntimeError`` instead of holding the
+   locks of every competency in the file until that transaction ends.
+   ``create_competency_criterion()`` takes the Tag lock itself, and the caller must hold the course-run lock for the
+   containment check, so both are required. They serialize check-then-act steps that no database constraint covers.
+   The unit is one competency because the Tag lock covers every course that uses the competency, and a whole-file
+   transaction would hold all of them for the whole import. A failure partway leaves the earlier competencies
+   imported, which is safe because a re-import adds only what is missing. This departs from the ticket's suggestion
+   of one transaction with no row locks.
 
 Consequences
 ------------
